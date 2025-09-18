@@ -1,0 +1,31 @@
+# 디렉토리(산출물/로그)
+output/
+runs/
+logs/
+wandb/
+.lightning_logs/
+
+# 데이터(레포 밖 또는 data/ 아래에 두는 걸 권장)
+data/
+*.tfrecord
+*.zip
+*.tar
+*.tar.gz
+
+# 파이썬/캐시
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
+
+# 모델/가중치/대용량
+*.pt
+*.pth
+*.ckpt
+*.bin
+*.onnx
+*.npy
+*.npz
+
+# 기타
+.env
+.DS_Store
