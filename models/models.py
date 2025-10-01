@@ -87,11 +87,13 @@ class PEFT_Attention(nn.Module):
     
     def add_lora(self, bottle_dim, targets=("q","v"), svd_init=False, svd_scale=1e-3,
                  impl: str = "ab", alpha: float = 1.0, svd_noise_std: float = 0.0,
-                 svd_diag_only: bool = False):
+                 svd_diag_only: bool = False, dropout: float = 0.0,
+                 subtract_base: bool = False, subtract_with_alpha: bool = False): #subtract_base
         """
         impl:
           - "ab": 기존 LoRA(A,B)
           - "svd": SVDLoRA(U, s, V) 3-분리 파라미터
+        dropout: LoRA 중간 활성화에 적용할 드롭아웃 비율
         """
         lora_dict = nn.ModuleDict({})
 
@@ -99,31 +101,52 @@ class PEFT_Attention(nn.Module):
             # 각 q/k/v는 D->D
             if "q" in targets:
                 lora_dict["q"] = SVDLoRA(self.embed_dim, self.embed_dim, r=bottle_dim, alpha=alpha,
-                                         dtype=self.dtype, device=self.device, diag_only=svd_diag_only)
+                                         dtype=self.dtype, device=self.device, diag_only=svd_diag_only, dropout=dropout)
             if "k" in targets:
                 lora_dict["k"] = SVDLoRA(self.embed_dim, self.embed_dim, r=bottle_dim, alpha=alpha,
-                                         dtype=self.dtype, device=self.device, diag_only=svd_diag_only)
+                                         dtype=self.dtype, device=self.device, diag_only=svd_diag_only, dropout=dropout)
             if "v" in targets:
                 lora_dict["v"] = SVDLoRA(self.embed_dim, self.embed_dim, r=bottle_dim, alpha=alpha,
-                                         dtype=self.dtype, device=self.device, diag_only=svd_diag_only)
+                                         dtype=self.dtype, device=self.device, diag_only=svd_diag_only, dropout=dropout)
 
             if svd_init:
                 W = self.in_proj.weight    # [3D, D]
                 D = self.embed_dim
                 if "q" in lora_dict:
-                    svd_init_svd_lora(lora_dict["q"], W[:D, :].t(), scale=svd_scale, noise_std=svd_noise_std)
+                    svd_init_svd_lora(
+                        lora_dict["q"],
+                        W[:D, :].t(),
+                        scale=svd_scale,
+                        noise_std=svd_noise_std,
+                        base_weight=(W[:D, :] if subtract_base else None),
+                        subtract_with_alpha=subtract_with_alpha,
+                    )
                 if "k" in lora_dict:
-                    svd_init_svd_lora(lora_dict["k"], W[D:2*D, :].t(), scale=svd_scale, noise_std=svd_noise_std)
+                    svd_init_svd_lora(
+                        lora_dict["k"],
+                        W[D:2*D, :].t(),
+                        scale=svd_scale,
+                        noise_std=svd_noise_std,
+                        base_weight=(W[D:2*D, :] if subtract_base else None),
+                        subtract_with_alpha=subtract_with_alpha,
+                    )
                 if "v" in lora_dict:
-                    svd_init_svd_lora(lora_dict["v"], W[2*D:3*D, :].t(), scale=svd_scale, noise_std=svd_noise_std)
+                    svd_init_svd_lora(
+                        lora_dict["v"],
+                        W[2*D:3*D, :].t(),
+                        scale=svd_scale,
+                        noise_std=svd_noise_std,
+                        base_weight=(W[2*D:3*D, :] if subtract_base else None),
+                        subtract_with_alpha=subtract_with_alpha,
+                    )
         else:
             # 각 q/k/v는 D->D 선형이므로 in_dim=out_dim=embed_dim
             if "q" in targets:
-                lora_dict["q"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device)
+                lora_dict["q"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device, dropout=dropout)
             if "k" in targets:
-                lora_dict["k"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device)
+                lora_dict["k"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device, dropout=dropout)
             if "v" in targets:
-                lora_dict["v"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device)
+                lora_dict["v"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device, dropout=dropout)
 
             if svd_init:
                 W = self.in_proj.weight
@@ -153,9 +176,13 @@ class PEFT_Attention(nn.Module):
         same_lora: bool = False,      # 동일 LoRA 초기화 여부
         diag_jitter_std: float = 0.0001,  # diag_jitter_std: 대각 성분 잡음 표준편차
         svd_distribute: str = "interleave", # svd_distribute: SVD 분배 방식
-        router_type: str = "linear",        # router_type: 라우터 옵션
+        dropout: float = 0.0,         # dropout: LoRA-MoE 드롭아웃 비율
+        router_type: str = "linear",        # router_type: 라우터 옵션 ('linear' | 'cosine' | 'svd')
         router_scale: float = 1.0,
         router_learn_scale: bool = False,
+        router_rank: Optional[int] = None,   # router가 svd일 때 rank
+        router_alpha: float = 1.0,           # router가 svd일 때 alpha(스케일)
+        router_bias: bool = True,            # router가 svd일 때 bias 사용 여부
         **kwargs,                           # 여분 인자 안전 수용
     ):
         moe_dict = nn.ModuleDict({})
@@ -167,12 +194,30 @@ class PEFT_Attention(nn.Module):
             # t : q/k/v, sl : 슬라이스 (0:D, D:2D, 2D:3D)
             for t, sl in (("q", slice(0, D)), ("k", slice(D, 2*D)), ("v", slice(2*D, 3*D))):
                 if t in targets:
-                    moe = MoESVDLoRA(D, bottle_dim, num_experts=num_experts, top_k=top_k, alpha=alpha,
-                                     dtype=self.dtype, device=self.device, diag_only=svd_diag_only,
-                                     expert_alphas=kwargs.get("expert_alphas", None))
+                    moe = MoESVDLoRA(
+                        D,
+                        bottle_dim,
+                        num_experts=num_experts,
+                        top_k=top_k,
+                        alpha=alpha,
+                        dtype=self.dtype,
+                        device=self.device,
+                        diag_only=svd_diag_only,
+                        expert_alphas=kwargs.get("expert_alphas", None),
+                        expert_rs=kwargs.get("expert_rs", None),
+                        dropout=dropout,
+                    )
                     # 라우터 구성(모듈이 지원할 경우)
                     try:
-                        router = RouterHead(D, num_experts, type=router_type, scale=router_scale, learn_scale=router_learn_scale)
+                        router = RouterHead(
+                            D, num_experts,
+                            type=router_type,
+                            scale=router_scale,
+                            learn_scale=router_learn_scale,
+                            rank=(int(router_rank) if router_rank is not None else None),
+                            alpha=float(router_alpha),
+                            bias=bool(router_bias),
+                        )
                         # Place router on same device/dtype as attention weights
                         router = router.to(device=self.device, dtype=self.dtype)
                         if hasattr(moe, "set_router"):
@@ -206,7 +251,15 @@ class PEFT_Attention(nn.Module):
                                   dtype=self.dtype, device=self.device)
                     # 라우터 구성(모듈이 지원할 경우)
                     try:
-                        router = RouterHead(D, num_experts, type=router_type, scale=router_scale, learn_scale=router_learn_scale)
+                        router = RouterHead(
+                            D, num_experts,
+                            type=router_type,
+                            scale=router_scale,
+                            learn_scale=router_learn_scale,
+                            rank=(int(router_rank) if router_rank is not None else None),
+                            alpha=float(router_alpha),
+                            bias=bool(router_bias),
+                        )
                         router = router.to(device=self.device, dtype=self.dtype)
                         if hasattr(moe, "set_router"):
                             moe.set_router(router)
@@ -353,16 +406,21 @@ class RouterHead(nn.Module):
     Expert 라우팅 헤드
     - type='linear': y = x @ W^T + b
     - type='cosine': y = scale * cos_norm(x, W)  (W는 expert 프로토타입)
+    - type='svd':    y = SVDLoRA(x; rank=r, alpha) + b  (저랭크 라우터)
     """
     def __init__(self, in_dim: int, n_experts: int, type: str = "linear",
-                 scale: float = 1.0, learn_scale: bool = False, bias: bool = True):
+                 scale: float = 1.0, learn_scale: bool = False, bias: bool = True,
+                 rank: int = None, alpha: float = 1.0):
         super().__init__()
         self.type = type.lower()
         self.in_dim = in_dim
         self.n_experts = n_experts
+        self._bias_flag = bool(bias)
+
         if self.type == "linear":
             # Ensure router linear is created on the same device/dtype as inputs later
             self.linear = nn.Linear(in_dim, n_experts, bias=bias)
+
         elif self.type == "cosine":
             # Match dtype/device lazily; real placement will be aligned by parent .to(device)
             self.weight = nn.Parameter(torch.empty(n_experts, in_dim))
@@ -371,6 +429,18 @@ class RouterHead(nn.Module):
                 self.scale = nn.Parameter(torch.tensor(float(scale)))
             else:
                 self.register_buffer("scale", torch.tensor(float(scale)))
+
+        elif self.type == "svd":
+            # rank must be provided and >= 1
+            if rank is None or int(rank) <= 0:
+                raise ValueError("RouterHead(type='svd') requires a positive 'rank'.")
+            # Use SVDLoRA(in_dim -> n_experts)
+            self.svd = SVDLoRA(in_dim, n_experts, r=int(rank), alpha=float(alpha))
+            # Optional bias to match linear head API
+            if bias:
+                self.bias = nn.Parameter(torch.zeros(n_experts))
+            else:
+                self.register_parameter("bias", None)
         else:
             raise ValueError(f"Unknown router type: {type}")
 
@@ -381,16 +451,23 @@ class RouterHead(nn.Module):
             if self.linear.weight.device != x.device:
                 self.linear = self.linear.to(x.device)
             return self.linear(x)
-        # cosine
-        # Safety for cosine router as well
-        if self.weight.device != x.device:
-            self.weight = nn.Parameter(self.weight.to(x.device))
-            if hasattr(self, "scale") and isinstance(self.scale, torch.Tensor) and self.scale.device != x.device:
-                self.scale = nn.Parameter(self.scale.to(x.device)) if self.scale.requires_grad else self.scale.to(x.device)
-        w = F.normalize(self.weight, dim=-1)              # (E, C)
-        x_n = F.normalize(x, dim=-1)                      # (..., C)
-        logits = self.scale * x_n.matmul(w.t())           # (..., E)
-        return logits
+
+        if self.type == "cosine":
+            # Safety for cosine router as well
+            if self.weight.device != x.device:
+                self.weight = nn.Parameter(self.weight.to(x.device))
+                if hasattr(self, "scale") and isinstance(self.scale, torch.Tensor) and self.scale.device != x.device:
+                    self.scale = nn.Parameter(self.scale.to(x.device)) if self.scale.requires_grad else self.scale.to(x.device)
+            w = F.normalize(self.weight, dim=-1)              # (E, C)
+            x_n = F.normalize(x, dim=-1)                      # (..., C)
+            logits = self.scale * x_n.matmul(w.t())           # (..., E)
+            return logits
+
+        # svd router
+        out = self.svd(x)  # (..., E)
+        if getattr(self, "bias", None) is not None:
+            out = out + self.bias
+        return out
 
 
 class PEFT_Block(nn.Module):

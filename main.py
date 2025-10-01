@@ -56,19 +56,12 @@ def main(args):
     else:
         cfg.output_dir = os.path.join("./output", cfg.output_dir)
 
-    # If exp_name is provided, append a timestamp and (optionally) sync directory leaf name
+    # If exp_name is provided, use it as-is (no timestamp), and sync directory leaf name
     try:
         exp = getattr(cfg, "exp_name", None)
-        ts = time.strftime("%m%d_%H%M%S")
-        # Detect timestamp-like exp_name (MMDD_HHMM or MMDD_HHMMSS)
-        is_ts = lambda s: bool(re.fullmatch(r"\d{4}_\d{4}(\d{2})?", str(s)))
-        if not exp or str(exp).strip() == "":
-            cfg.exp_name = ts
-        elif is_ts(exp):
-            cfg.exp_name = str(exp)
-        else:
-            if ts not in str(exp):
-                cfg.exp_name = f"{exp}_{ts}"
+        exp_str = str(exp).strip() if exp is not None else ""
+        if exp_str:
+            cfg.exp_name = exp_str
             # Determine if CLI explicitly provided output_dir
             cli_overrode_output_dir = False
             try:
@@ -94,9 +87,8 @@ def main(args):
                 return path
         except Exception:
             return path
-        # Append timestamp suffix to avoid clobbering previous results
-        # Use MMDD (no year) as requested
-        suffix = time.strftime("-%m%d-%H%M%S")
+        # Append a short suffix (MMSS) to avoid clobbering previous results
+        suffix = time.strftime("-%M%S")
         new_path = path + suffix
         print(f"[info] output_dir exists and non-empty; use {new_path}")
         return new_path

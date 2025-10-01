@@ -10,12 +10,16 @@ from sklearn.linear_model import LogisticRegression
 from functools import partial
 import torch.nn as nn
 from tqdm import tqdm
+import warnings
 
 import torch
 import torch.nn.functional as F  # 추가
+from torch.cuda.amp import GradScaler  # GradScaler import 추가
 from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data import DataLoader
 from torchvision import transforms
+from torchvision.datasets import ImageFolder  # ImageFolder import 추가
+from torchvision.transforms import InterpolationMode  # InterpolationMode import 추가
 from collections import defaultdict
 
 from clip import clip
@@ -34,6 +38,158 @@ from utils.losses import *
 from utils.meter import AverageMeter
 from utils.samplers import DownSampler
 from utils.transforms import *
+
+
+# GroupBatchSampler를 Trainer 클래스 외부로 이동
+class GroupBatchSampler:
+    def __init__(self, labels, cls_to_group, batch_size: int, shuffle: bool = True, drop_last: bool = False,
+                 balance_mode: str = "none", epoch_start_balance: int = 0):
+        # labels: torch.LongTensor [N]
+        self.labels = labels # 정수형 레이블 리스트
+        self.cls_to_group = cls_to_group # "many" / "mid" / "few" 문자열 리스트
+        self.batch_size = int(batch_size)
+        self.shuffle = bool(shuffle) # 배치 셔플 여부
+        self.drop_last = bool(drop_last) # 마지막 배치 버림 여부
+        self.balance_mode = str(balance_mode or "none").lower() # "none" / "tail_to_mid" / "tail_alone"
+        self.epoch_start_balance = int(max(0, epoch_start_balance)) # 해당 epoch부터 오버샘플링 시작
+        self._cur_epoch = 0
+        # 그룹별 인덱스 사전 구성
+        self.group2indices = {}
+        # 인덱스를 리스트로 변환 후 그룹별로 인덱스 분류
+        lbl_list = labels.tolist() if torch.is_tensor(labels) else list(labels)
+        for i, y in enumerate(lbl_list):
+            g = cls_to_group[int(y)] # 레이블에 해당하는 그룹, ex : cls_to_group = {0: "head", 1: "tail"}
+            self.group2indices.setdefault(g, []).append(i) # 데이터 인덱스를 그룹별로 분류
+        # ex) group2indices = {"head": [0,2,5,6,...], "tail": [1,3,4,7,...], "mid": [...]}
+        
+        # 기본(오버샘플링 전) 그룹별 배치 수 계산 저장
+        self.base_group_counts = {}
+        # g : 그룹 이름, idxs : 해당 그룹의 데이터 인덱스 리스트
+        for g, idxs in self.group2indices.items():
+            n_full, rem = divmod(len(idxs), self.batch_size)
+            cnt = n_full
+            if (not self.drop_last) and rem > 0:
+                cnt += 1
+            # base_group_counts : 그룹별 배치 수
+            self.base_group_counts[g] = cnt
+
+    def set_epoch(self, epoch_idx: int):
+        self._cur_epoch = int(max(0, epoch_idx))
+
+    def __iter__(self):
+        # 그룹별로 셔플 후 동일 그룹 내에서만 배치를 생성, 그 뒤 전체 배치들을 셔플하여 반환
+        all_batches = []
+
+        # 1) 기본 청크 분할
+        group_batches = {}
+        for g, idxs in self.group2indices.items(): # 그룹별 배치 생성
+            idxs = list(idxs)
+            if self.shuffle: # 그룹 내에서 데이터 셔플
+                random.shuffle(idxs)
+            batches = []
+            for s in range(0, len(idxs), self.batch_size):
+                chunk = idxs[s:s + self.batch_size]
+                if self.drop_last and len(chunk) < self.batch_size:
+                    continue
+                batches.append(chunk) # 배치 단위로 청크, [[], [], ...]
+            group_batches[g] = (idxs, batches) # 그룹별 (인덱스 리스트, 배치 청크 리스트) 저장
+
+        # 2) tail_alone 모드: Head와 Mid를 혼합하여 배치 생성, Tail은 단독 배치
+        if self.balance_mode == "tail_alone":
+            # Head와 Mid 인덱스를 합쳐서 혼합 배치 생성
+            head_indices = self.group2indices.get("head", [])
+            mid_indices = self.group2indices.get("mid", [])
+            
+            if head_indices or mid_indices:
+                # Head + Mid 인덱스 합치기
+                mixed_indices = list(head_indices) + list(mid_indices)
+                if self.shuffle:
+                    random.shuffle(mixed_indices)
+                
+                # 혼합 배치 생성
+                mixed_batches = []
+                for s in range(0, len(mixed_indices), self.batch_size):
+                    chunk = mixed_indices[s:s + self.batch_size]
+                    if self.drop_last and len(chunk) < self.batch_size:
+                        continue
+                    mixed_batches.append(chunk)
+                
+                # 기존 head, mid 배치를 혼합 배치로 교체
+                if "head" in group_batches:
+                    del group_batches["head"]
+                if "mid" in group_batches:
+                    del group_batches["mid"]
+                group_batches["head_mid_mixed"] = (mixed_indices, mixed_batches)
+        
+        # 3) tail_to_mid 오버샘플링 옵션 (특정 에폭 이후부터 적용)
+        elif self.balance_mode == "tail_to_mid" and self._cur_epoch >= self.epoch_start_balance:
+            B = self.base_group_counts.get("mid", 0)
+            C = self.base_group_counts.get("tail", 0)
+            if "tail" in group_batches and C > 0 and B > C:
+                n = B // C
+                # 목표 최종 tail 배치 수 = n*C
+                # 이미 C가 있으므로 추가해야 할 배치 수 = (n-1)*C (n>=1)
+                add = max(0, (n - 1) * C)
+                if add > 0:
+                    idxs, batches = group_batches["tail"]
+                    if len(idxs) > 0:
+                        for _ in range(add):
+                            extra = [idxs[random.randrange(len(idxs))] for __ in range(self.batch_size)]
+                            if self.drop_last and len(extra) < self.batch_size:
+                                continue
+                            batches.append(extra)
+                        group_batches["tail"] = (idxs, batches)
+
+        # 4) 병합
+        for g, (_, batches) in group_batches.items():
+            all_batches.extend(batches)
+        if self.shuffle: # 배치 순서 섞음
+            random.shuffle(all_batches)
+        for b in all_batches:
+            yield b
+
+    def __len__(self):
+        # 기본 길이 계산
+        group_counts = {}
+        for g, idxs in self.group2indices.items():
+            n_full, rem = divmod(len(idxs), self.batch_size)
+            cnt = n_full
+            if (not self.drop_last) and rem > 0:
+                cnt += 1
+            group_counts[g] = cnt
+        
+        # tail_alone 모드: Head와 Mid를 합쳐서 계산
+        if self.balance_mode == "tail_alone":
+            head_count = group_counts.get("head", 0)
+            mid_count = group_counts.get("mid", 0)
+            tail_count = group_counts.get("tail", 0)
+            
+            # Head + Mid 인덱스 총 개수로 혼합 배치 수 계산
+            head_indices = len(self.group2indices.get("head", []))
+            mid_indices = len(self.group2indices.get("mid", []))
+            mixed_total = head_indices + mid_indices
+            
+            if mixed_total > 0:
+                n_full, rem = divmod(mixed_total, self.batch_size)
+                mixed_batches = n_full
+                if (not self.drop_last) and rem > 0:
+                    mixed_batches += 1
+                
+                # Head와 Mid 개별 카운트 대신 혼합 카운트 + Tail 카운트 반환
+                return mixed_batches + tail_count
+            else:
+                return tail_count
+            
+        # tail_to_mid 오버샘플링 옵션 적용 시 길이 재계산
+        elif self.balance_mode == "tail_to_mid" and self._cur_epoch >= self.epoch_start_balance:
+            B = self.base_group_counts.get("mid", 0)
+            C = self.base_group_counts.get("tail", 0)
+            if C > 0 and B > C:
+                n = B // C
+                # 최종 tail 배치 수 = n*C
+                group_counts["tail"] = C * n
+                
+        return sum(group_counts.values())
 
 
 class Trainer:
@@ -59,6 +215,8 @@ class Trainer:
         if device_count > 1 and cfg.gpu is None:
             print(f"Multiple GPUs detected (n_gpus={device_count}), use all of them!")
             self.model = nn.DataParallel(self.model)
+            # DataParallel 적용 후 다시 GPU로 이동
+            self.model = self.model.to(self.device)
     
     def build_model(self):
         cfg = self.cfg
@@ -247,65 +405,33 @@ class Trainer:
         assert cfg.batch_size % cfg.accum_step == 0, "batch_size must be divisible by accum_step"
         micro_batch_size = cfg.batch_size // cfg.accum_step
 
-        # 단일 그룹 배치 샘플러: yaml의 class_groups를 기반으로 배치를 그룹 단일로 구성
-        class GroupBatchSampler:
-            def __init__(self, labels, cls_to_group, batch_size: int, shuffle: bool = True, drop_last: bool = False):
-                # labels: torch.LongTensor [N]
-                self.labels = labels
-                self.cls_to_group = cls_to_group
-                self.batch_size = int(batch_size)
-                self.shuffle = bool(shuffle)
-                self.drop_last = bool(drop_last)
-                # 그룹별 인덱스 사전 구성
-                self.group2indices = {}
-                lbl_list = labels.tolist() if torch.is_tensor(labels) else list(labels)
-                for i, y in enumerate(lbl_list):
-                    g = cls_to_group[int(y)]
-                    self.group2indices.setdefault(g, []).append(i)
-
-            def __iter__(self):
-                # 그룹별로 셔플 후 동일 그룹 내에서만 배치를 생성, 그 뒤 전체 배치들을 셔플하여 반환
-                all_batches = []
-                for g, idxs in self.group2indices.items():
-                    idxs = list(idxs)
-                    if self.shuffle:
-                        random.shuffle(idxs)
-                    # 청크 분할
-                    for s in range(0, len(idxs), self.batch_size):
-                        chunk = idxs[s:s + self.batch_size]
-                        if self.drop_last and len(chunk) < self.batch_size:
-                            continue
-                        all_batches.append(chunk)
-                if self.shuffle:
-                    random.shuffle(all_batches)
-                for b in all_batches:
-                    yield b
-
-            def __len__(self):
-                total = 0
-                for idxs in self.group2indices.values():
-                    n_full, rem = divmod(len(idxs), self.batch_size)
-                    total += n_full
-                    if (not self.drop_last) and rem > 0:
-                        total += 1
-                return total
-
-        # class_groups가 설정되어 있고, 실제로 2개 이상 그룹이 존재하면 그룹 배치 샘플러 사용
-        use_group_batch = False
-        try:
-            uniq_groups = set(self.cls_to_group)
-            use_group_batch = (len(uniq_groups) >= 2) and hasattr(train_dataset, "labels")
-        except Exception:
-            use_group_batch = False
-
+        # 그룹 배치 사용 여부 결정
+        use_group_batch = self._should_use_group_batch()
+    
         if use_group_batch:
-            print("[info] Use GroupBatchSampler to build single-group batches")
-            batch_sampler = GroupBatchSampler(train_dataset.labels, self.cls_to_group,
-                                              batch_size=micro_batch_size, shuffle=True, drop_last=False)
+            balance_mode = self._get_group_batch_balance_mode()
+            balance_start = self._get_group_batch_balance_start()
+        
+            if balance_mode == "tail_alone":
+                print(f"[INFO] Using GroupBatchSampler: Tail 개별 배치, Head+Mid 혼합 배치")
+            elif balance_mode == "none":
+                print(f"[INFO] Using GroupBatchSampler: 모든 그룹 개별 배치")
+            else:
+                print(f"[INFO] Using GroupBatchSampler for group-based batching")
+                
+            if balance_mode != "none" and balance_start > 0:
+                print(f"[INFO] Balance mode starts from epoch {balance_start}")
+            
+            batch_sampler = GroupBatchSampler(
+                train_dataset.labels, self.cls_to_group,
+                batch_size=micro_batch_size, shuffle=True, drop_last=False,
+                balance_mode=balance_mode, epoch_start_balance=balance_start,
+            )
             self.train_loader = DataLoader(train_dataset,
                 batch_sampler=batch_sampler,
                 num_workers=cfg.num_workers, pin_memory=True)
         else:
+            print("[INFO] Using standard DataLoader with random shuffling")
             self.train_loader = DataLoader(train_dataset,
                 batch_size=micro_batch_size, shuffle=True,
                 num_workers=cfg.num_workers, pin_memory=True)
@@ -314,13 +440,83 @@ class Trainer:
             batch_size=64, shuffle=False,
             sampler=DownSampler(init_dataset.labels, n_max=100),
             num_workers=cfg.num_workers, pin_memory=True)
-        
+    
         self.test_loader = DataLoader(test_dataset,
             batch_size=64, shuffle=False,
             num_workers=cfg.num_workers, pin_memory=True)
-    
+
         print("Total training points:", sum(self.cls_num_list))
         print("Class frequencies:", self.cls_num_list)
+
+    def _should_use_group_batch(self) -> bool:
+        """그룹 배치 사용 여부 결정"""
+        cfg = self.cfg
+    
+        # 1. 명시적 설정 확인 (group_batch.enable)
+        if hasattr(cfg, "group_batch") and isinstance(cfg.group_batch, dict):
+            enable_value = cfg.group_batch.get("enable", False)
+            # true 또는 "tail_alone"이면 그룹 배치 사용
+            return enable_value is True or enable_value == "tail_alone"
+    
+        # 2. 단순 플래그 확인 (use_group_batch)
+        if hasattr(cfg, "use_group_batch"):
+            return bool(cfg.use_group_batch)
+    
+        # 3. 기존 로직 (자동 판단) - 기본값을 True로 설정
+        try:
+            if hasattr(self, 'cls_to_group'):
+                uniq_groups = set(self.cls_to_group)
+                has_labels = hasattr(self, 'cls_num_list') and len(self.cls_num_list) > 0
+                auto_enable = len(uniq_groups) >= 2 and has_labels
+                print(f"[INFO] Auto-detected group batch: {auto_enable} (groups={len(uniq_groups)}, has_labels={has_labels})")
+                return auto_enable
+            else:
+                print("[WARN] cls_to_group not found, using standard batching")
+                return False
+        except Exception as e:
+            print(f"[WARN] Failed to auto-detect group batch: {e}")
+            return False
+
+    def _get_group_batch_balance_mode(self) -> str:
+        """그룹 배치 밸런싱 모드 반환 - enable 값으로 결정"""
+        cfg = self.cfg
+        
+        # group_batch.enable 값으로 모드 결정
+        if hasattr(cfg, "group_batch") and isinstance(cfg.group_batch, dict):
+            enable_value = cfg.group_batch.get("enable", False)
+            
+            if enable_value is True:
+                return "none"  # 모든 그룹 개별 배치 (기본 GroupBatchSampler 동작)
+            elif enable_value == "tail_alone":
+                return "tail_alone"  # tail만 개별, head+mid 혼합
+            else:  # False
+                return "mixed"  # 완전 혼합 (표준 DataLoader)
+        
+        # 기존 설정 폴백
+        if hasattr(cfg, "group_batch_balance"):
+            return str(cfg.group_batch_balance).lower()
+        
+        return "none"
+
+    def _get_group_batch_balance_start(self) -> int:
+        """그룹 배치 밸런싱 시작 에폭 반환"""
+        cfg = self.cfg
+        
+        # group_batch.balance_start_epoch 우선
+        if hasattr(cfg, "group_batch") and isinstance(cfg.group_batch, dict):
+            start = cfg.group_batch.get("balance_start_epoch")
+            if start is not None:
+                return int(start)
+        
+        # 기존 설정 폴백
+        if hasattr(cfg, "group_balance_start_epoch"):
+            return int(cfg.group_balance_start_epoch)
+        
+        return 0
+
+
+
+
 
     def build_criterion(self):
         cfg = self.cfg
@@ -412,14 +608,53 @@ class Trainer:
                 if layers is None:
                     return list(range(n_layers))
                 if isinstance(layers, int):
-                    return list(range(n_layers - layers, n_layers))
+                    # last `layers` blocks
+                    return list(range(max(0, n_layers - layers), n_layers))
                 if isinstance(layers, (list, tuple)):
-                    return list(layers)
+                    return [int(i) for i in layers]
                 if isinstance(layers, str):
                     s = layers.strip().lower()
+                    # all layers
                     if s == "all":
                         return list(range(n_layers))
-                    return [int(x) for x in s.split(",") if x.strip() != ""]
+                    # even/odd layers
+                    if s in ("even", "odd"):
+                        parity = 0 if s == "even" else 1
+                        return [i for i in range(n_layers) if (i % 2) == parity]
+                    # slice-like syntax: "start:end:step", with any part optional (e.g., "::2", "1::2", ":5", "-4:")
+                    if ":" in s and all(ch in "0123456789:-+ " for ch in s):
+                        parts = [p.strip() for p in s.split(":")]
+                        if len(parts) in (2, 3):
+                            def to_int_or_none(x):
+                                return None if x == "" else int(x)
+                            start = to_int_or_none(parts[0]) if len(parts) >= 1 else None
+                            end = to_int_or_none(parts[1]) if len(parts) >= 2 else None
+                            step = to_int_or_none(parts[2]) if len(parts) == 3 else None
+                            if step is None:
+                                step = 1
+                            # Python slice semantics using a concrete list then slicing
+                            seq = list(range(n_layers))
+                            sl = slice(start, end, step)
+                            out = seq[sl]
+                            return list(out)
+                    # range(...) syntax similar to Python range, clipped to [0, n_layers)
+                    if s.startswith("range(") and s.endswith(")"):
+                        inner = s[len("range("):-1]
+                        nums = [int(x.strip()) for x in inner.split(",") if x.strip() != ""]
+                        if len(nums) == 1:
+                            it = range(0, nums[0])
+                        elif len(nums) == 2:
+                            it = range(nums[0], nums[1])
+                        elif len(nums) == 3:
+                            it = range(nums[0], nums[1], nums[2])
+                        else:
+                            raise ValueError(f"range() expects 1-3 integers, got: {inner}")
+                        return [i for i in it if 0 <= i < n_layers]
+                    # fallback: comma-separated integers
+                    try:
+                        return [int(x) for x in s.split(",") if x.strip() != ""]
+                    except Exception:
+                        pass
                 raise ValueError(f"Invalid layers spec: {layers}")
             
             if _cfg.fft: # full fine-tuning
@@ -456,7 +691,15 @@ class Trainer:
                 targets = tuple(getattr(_cfg, "lora_targets", ("q","v")))
                 # same_lora는 v: 블록에 둘 수도 있고, 전역(cfg.same_lora)에 둘 수도 있게 지원
                 same_lora = getattr(_cfg, "same_lora", getattr(self.cfg, "same_lora", False))
-                diag_jitter_std = getattr(self.cfg, "diag_jitter_std", 1e-4)
+                # Dropout 설정 추가
+                lora_dropout = getattr(_cfg, "lora_dropout", 0.0)
+                # Jitter for SVD diagonal init (prefer per-branch key, fallback to global or default)
+                diag_jitter_std = (
+                    getattr(_cfg, "lora_svd_diag_jitter", None)
+                    if hasattr(_cfg, "lora_svd_diag_jitter") else None
+                )
+                if diag_jitter_std is None:
+                    diag_jitter_std = getattr(self.cfg, "diag_jitter_std", 1e-4)
                 svd_distribute = getattr(_cfg, "lora_svd_distribute", "interleave")  # ← 추가
 
                 if use_moe:
@@ -465,32 +708,82 @@ class Trainer:
                     moe_impl = "svd" if impl in ("moe_svd", "svd") else "ab"
                     svd_noise_std = getattr(_cfg, "lora_svd_noise_std", 0.01)
                     expert_alphas = getattr(_cfg, "lora_moe_alphas", None)
+                    expert_rs = getattr(_cfg, "lora_moe_ranks", None)
+                    # If expert ranks are provided, set expert count to its length
+                    try:
+                        if isinstance(expert_rs, (list, tuple)) and len(expert_rs) > 0:
+                            num_experts = int(len(expert_rs))
+                    except Exception:
+                        pass
+                    # Clamp top_k to [0, num_experts]
+                    try:
+                        if top_k is not None:
+                            top_k = int(top_k)
+                            if top_k > num_experts:
+                                top_k = num_experts
+                            if top_k < 0:
+                                top_k = 0
+                    except Exception:
+                        pass
                     # same_lora 특이값 선택 옵션(연속 top-r 대신 stride 간격 선택)
                     same_pick_stride = getattr(_cfg, "same_pick_stride", 1)
                     same_pick_offset = getattr(_cfg, "same_pick_offset", 0)
                     same_pick_wrap = getattr(_cfg, "same_pick_wrap", True)
                     subtract_strategy = getattr(_cfg, "subtract_strategy", getattr(self.cfg, "subtract_strategy", "mean"))
+                    # Router options
+                    router_type = getattr(_cfg, "lora_router_type", "linear")
+                    router_scale = getattr(_cfg, "lora_router_scale", 1.0)
+                    router_learn_scale = getattr(_cfg, "lora_router_learn_scale", False)
+                    router_rank = getattr(_cfg, "lora_router_rank", None)
+                    router_alpha = getattr(_cfg, "lora_router_alpha", 1.0)
+                    router_bias = getattr(_cfg, "lora_router_bias", True)
+
                     print(f"Add LoRA-MoE impl={moe_impl} (experts={num_experts}, top_k={top_k}, "
                           f"svd_init={svd_init}, svd_scale={svd_scale}, diag_only={svd_diag_only}, targets={targets}, "
-                          f"same_lora={same_lora}, diag_jitter_std={diag_jitter_std}, stride={same_pick_stride}, offset={same_pick_offset}, wrap={same_pick_wrap}, subtract={subtract_strategy}, expert_alphas={expert_alphas}) "
+                          f"same_lora={same_lora}, diag_jitter_std={diag_jitter_std}, stride={same_pick_stride}, offset={same_pick_offset}, wrap={same_pick_wrap}, subtract={subtract_strategy}, expert_alphas={expert_alphas}, expert_ranks={expert_rs}, "
+                          f"router={{type:{router_type}, rank:{router_rank}, alpha:{router_alpha}, scale:{router_scale}, learn_scale:{router_learn_scale}, bias:{router_bias}}}) "
                           f"with bottle_dim {bottle_dim} to layers {layers}")
-                    _encoder.add_lora_moe(layers=layers, bottle_dim=bottle_dim,
-                                          num_experts=num_experts, top_k=top_k,
-                                          svd_init=svd_init, svd_scale=svd_scale,
-                                          impl=moe_impl, svd_diag_only=svd_diag_only,
-                                          svd_noise_std=svd_noise_std, targets=targets,
-                                          same_lora=same_lora, diag_jitter_std=diag_jitter_std,
-                                          svd_distribute=svd_distribute,
-                                          same_pick_stride=same_pick_stride,
-                                          same_pick_offset=same_pick_offset,
-                                          same_pick_wrap=same_pick_wrap,
-                                          expert_alphas=expert_alphas,
-                                          subtract_strategy=subtract_strategy)  # ← 전달
+                    # Attach router args explicitly
+                    _encoder.add_lora_moe(
+                        layers=layers, bottle_dim=bottle_dim,
+                        num_experts=num_experts, top_k=top_k,
+                        svd_init=svd_init, svd_scale=svd_scale,
+                        impl=moe_impl, svd_diag_only=svd_diag_only,
+                        svd_noise_std=svd_noise_std, targets=targets,
+                        same_lora=same_lora, diag_jitter_std=diag_jitter_std,
+                        svd_distribute=svd_distribute,
+                        same_pick_stride=same_pick_stride,
+                        same_pick_offset=same_pick_offset,
+                        same_pick_wrap=same_pick_wrap,
+                        expert_alphas=expert_alphas,
+                        expert_rs=expert_rs,
+                        subtract_strategy=subtract_strategy,
+                        dropout=lora_dropout,  # 드롭아웃 추가
+                        router_type=router_type,
+                        router_scale=router_scale,
+                        router_learn_scale=router_learn_scale,
+                        router_rank=router_rank,
+                        router_alpha=router_alpha,
+                        router_bias=router_bias,
+                    )
                 else:
                     print(f"Add LoRA impl={impl} (svd_init={svd_init}, svd_scale={svd_scale}, "
-                          f"diag_only={svd_diag_only}, targets={targets}) with bottle_dim {bottle_dim} to layers {layers}")
-                    _encoder.add_lora(layers=layers, bottle_dim=bottle_dim, svd_init=svd_init,
-                                      svd_scale=svd_scale, impl=impl, svd_diag_only=svd_diag_only, targets=targets)
+                          f"diag_only={svd_diag_only}, targets={targets}, dropout={lora_dropout}) with bottle_dim {bottle_dim} to layers {layers}")
+                    # Optional: subtract low-rank init from base for SVD-LoRA (single) controlled by config
+                    subtract_base = bool(getattr(_cfg, "lora_svd_subtract_base", False))
+                    subtract_with_alpha = bool(getattr(_cfg, "lora_svd_subtract_with_alpha", False))
+                    _encoder.add_lora(
+                        layers=layers,
+                        bottle_dim=bottle_dim,
+                        svd_init=svd_init,
+                        svd_scale=svd_scale,
+                        impl=impl,
+                        svd_diag_only=svd_diag_only,
+                        targets=targets,
+                        dropout=lora_dropout,
+                        subtract_base=subtract_base,
+                        subtract_with_alpha=subtract_with_alpha,
+                    )
             # ↓↓↓ 중복된 별도 MoE 블록은 제거하세요 (같은 걸 두 번 추가되는 문제 방지)
             # if getattr(_cfg, "lora_moe", False):
             #     layers = parse_layers(_cfg.lora_layers)
@@ -620,16 +913,28 @@ class Trainer:
         for p in self.tuner.parameters():
             p.requires_grad_(True)
 
-        # LoRA 전용 파라미터만 수집(튜너에 들어간 classifier는 제외)
+        # LoRA/Router 파라미터 수집(튜너에 들어간 classifier는 제외)
         lora_params = []
+        router_params = []
         for n, p in self.tuner.named_parameters():
             if n.startswith("classifier."):
                 continue
-            lora_params.append(p)
+            if ".router." in n:
+                router_params.append(p)
+            else:
+                lora_params.append(p)
 
         lr_lora = getattr(cfg, "lr_lora", None) or cfg.lr
         wd_lora = getattr(cfg, "wd_lora", 0.0)
-        param_groups = [{"params": lora_params, "lr": lr_lora, "weight_decay": wd_lora}]
+        wd_router = getattr(cfg, "router_weight_decay", None)
+        if wd_router is None:
+            wd_router = wd_lora
+
+        param_groups = []
+        if lora_params:
+            param_groups.append({"params": lora_params, "lr": lr_lora, "weight_decay": wd_lora})
+        if router_params:
+            param_groups.append({"params": router_params, "lr": lr_lora, "weight_decay": wd_router})
 
         # 분류기 파라미터 그룹(옵션, tuner에 등록된 것을 우선 사용)
         clf_params = []
@@ -664,8 +969,7 @@ class Trainer:
         self.optim = torch.optim.AdamW(param_groups)
         self.optim.zero_grad()
         self.sched = torch.optim.lr_scheduler.CosineAnnealingLR(self.optim, cfg.num_epochs)
-        self.scaler = (torch.amp.GradScaler('cuda', enabled=(cfg.prec_train == "amp" and torch.cuda.is_available()))
-                       if hasattr(torch, "amp") else None)
+        self.scaler = GradScaler(enabled=(cfg.prec_train == "amp" and torch.cuda.is_available()))
 
         # 동결 상태 점검(임포트 시점이 아닌, 세팅 완료 후에 호출)
         debug_check_base_trainable(self.model)
@@ -733,62 +1037,174 @@ class Trainer:
         # Record the starting time (for computing the elapsed time)
         time_start = time.time()
 
+        # 학습 시작 시 그룹별 배치 수 출력 (오버샘플링 적용 전 기준)
+        try:
+            bs = getattr(self.train_loader, "batch_sampler", None)
+            base_counts = getattr(bs, "base_group_counts", None)
+            if isinstance(base_counts, dict):
+                A = int(base_counts.get("head", 0))
+                B = int(base_counts.get("mid", 0))
+                C = int(base_counts.get("tail", 0))
+                print(f"Head 배치수 : {A}, mid 배치수: {B}, Tail 배치 수: {C}")
+        except Exception:
+            pass
+
+        # Validation history for plotting at the end
+        val_hist = {
+            "acc": [],
+            "mean": [],
+            "many": [],  # head
+            "med": [],   # mid
+            "few": [],   # tail
+        }
+
         num_epochs = cfg.num_epochs
         for epoch_idx in range(num_epochs):
             self.tuner.train()
+            # Oversampling on/off per epoch
+            try:
+                bs = getattr(self.train_loader, "batch_sampler", None)
+                if hasattr(bs, "set_epoch"):
+                    bs.set_epoch(epoch_idx)
+            except Exception:
+                pass
+
+            # Optionally stop classifier training after a certain epoch (0-based)
+            try:
+                freeze_after = getattr(cfg, "classifier_freeze_after", None)
+                # 음수면 동결 비활성화, 0 이상일 때 해당 에폭부터 동결
+                if freeze_after is not None and int(freeze_after) >= 0 and int(epoch_idx) >= int(freeze_after):
+                    if not getattr(self, "_classifier_frozen", False):
+                        self._set_classifier_trainable(False)
+                        self._classifier_frozen = True
+                else:
+                    # Re-enable if previously frozen and we're before threshold (e.g., resuming with different cfg)
+                    if getattr(self, "_classifier_frozen", False):
+                        self._set_classifier_trainable(True)
+                        self._classifier_frozen = False
+            except Exception:
+                pass
             end = time.time()
 
             num_batches = len(self.train_loader)
-            # 누적 윈도우 동안 허용 파트(그룹 정책)의 합집합을 모아두었다가 step 직전에 마스킹합니다.
-            accum_allowed_parts = None  # type: ignore
+            # 단일 그룹 누적창을 보장: 그룹이 바뀌면 즉시 플러시(step)하고 리셋
+            prev_group = None
+            accum_k = 0
+
             for batch_idx, (image, label) in enumerate(self.train_loader):
                 image = image.to(self.device)
                 label = label.to(self.device)
 
-                # 현재 배치가 포함하는 그룹들의 허용 파트를 합집합으로 계산
-                # self.cls_to_group, self.group_allowed_parts 는 _build_group_policies()에서 세팅됨
+                # GroupBatchSampler 사용 여부 확인
+                using_group_batch = (
+                    hasattr(self.train_loader, 'batch_sampler') and 
+                    isinstance(getattr(self.train_loader, 'batch_sampler', None), GroupBatchSampler)
+                )
+
+                # 현재 배치의 그룹 파악
                 with torch.no_grad():
                     groups_in_batch = { self.cls_to_group[int(y.item())] for y in label.view(-1) }
-                    batch_allowed = set()
-                    for g in groups_in_batch:
-                        batch_allowed |= set(self.group_allowed_parts.get(g, set()))
-                    accum_allowed_parts = (batch_allowed if accum_allowed_parts is None
-                                           else (accum_allowed_parts | batch_allowed))
 
+                # GroupBatchSampler 사용 시 그룹 처리
+                if using_group_batch:
+                    # tail_alone 모드에서는 Head+Mid 혼합 배치 허용
+                    balance_mode = self._get_group_batch_balance_mode()
+                    if balance_mode == "tail_alone" and groups_in_batch == {"head", "mid"}:
+                        cur_group = "head_mid_mixed"  # 혼합 그룹으로 처리
+                    elif len(groups_in_batch) == 1:
+                        cur_group = next(iter(groups_in_batch))
+                    else:
+                        # 예상치 못한 혼합 그룹
+                        assert False, f"예상치 못한 그룹 혼합: {groups_in_batch} (balance_mode={balance_mode})"
+                else:
+                    # 표준 DataLoader 사용 시: 혼합 그룹을 더미 그룹으로 처리
+                    cur_group = "__mixed__"
+                
+                cur_allowed = set(self.group_allowed_parts.get(cur_group, set()))
+
+                # 누적창 도중 그룹이 바뀌면 조기 step (GroupBatchSampler 사용 시에만)
+                if using_group_batch and prev_group is not None and cur_group != prev_group and accum_k > 0:
+                    # 그룹 변경 감지: 즉시 step하여 누적창 마감
+                    try:
+                        gc = float(getattr(cfg, "grad_clip", 0.0) or 0.0)
+                    except Exception:
+                        gc = 0.0
+                    if cfg.prec_train == "amp":
+                        if gc > 0.0:
+                            try:
+                                self.scaler.unscale_(self.optim)
+                                torch.nn.utils.clip_grad_norm_(self.tuner.parameters(), max_norm=gc)
+                            except Exception:
+                                pass
+                        self.scaler.step(self.optim)
+                        self.scaler.update()
+                    else:
+                        if gc > 0.0:
+                            try:
+                                torch.nn.utils.clip_grad_norm_(self.tuner.parameters(), max_norm=gc)
+                            except Exception:
+                                pass
+                        self.optim.step()
+                    self.optim.zero_grad(set_to_none=True)
+                    accum_k = 0
+
+                # 그룹 정보 업데이트
+                prev_group = cur_group
+
+                # Forward/Backward
                 if cfg.prec_train == "amp":
                     with torch.autocast(device_type="cuda"):
-                        logit = self.model(image=image, **model_args) # 모델 forward, PEFT_Model Forward
-                        loss = self.criterion(logit, label)           # loss 생성
-                        # Router auxiliary loss (optional)
+                        logit = self.model(image=image, **model_args)
+                        loss = self.criterion(logit, label)
                         aux_w = float(getattr(cfg, "router_aux_weight", 0.0) or 0.0)
                         if aux_w > 0:
                             aux_loss = self._compute_router_aux_loss(label)
                             loss = loss + aux_w * aux_loss
-                    self.scaler.scale(loss / cfg.accum_step).backward() # loss 역전파, accum_step으로 오차를 나눠서 누적
-                    if ((batch_idx + 1) % cfg.accum_step == 0) or (batch_idx + 1 == num_batches):
-                        # 누적된 그라디언트에서 그룹 정책에 의해 허용되지 않은 파트는 0으로 마스킹
-                        if accum_allowed_parts is not None:
-                            self._mask_grads_for_group(accum_allowed_parts)
-                        self.scaler.step(self.optim) # 미니배치 내부에서 accum_step==0일 경우 (or 배치 끝) 파라미터 업데이트
-                        self.scaler.update()         # learning rate, scaler등 내부 상태 업데이트
-                        self.optim.zero_grad()
-                        accum_allowed_parts = None
+                    self.scaler.scale(loss / cfg.accum_step).backward()
+                    # 배치별 즉시 마스킹: 현재 배치 기준 비허용 파트 grad=0
+                    self._mask_grads_for_group(cur_allowed)
+                        
                 else:
                     logit = self.model(image=image, **model_args)
                     loss = self.criterion(logit, label)
-                    # Router auxiliary loss (optional)
                     aux_w = float(getattr(cfg, "router_aux_weight", 0.0) or 0.0)
                     if aux_w > 0:
                         aux_loss = self._compute_router_aux_loss(label)
                         loss = loss + aux_w * aux_loss
                     (loss / cfg.accum_step).backward()
-                    if ((batch_idx + 1) % cfg.accum_step == 0) or (batch_idx + 1 == num_batches):
-                        # 누적된 그라디언트에서 그룹 정책에 의해 허용되지 않은 파트는 0으로 마스킹
-                        if accum_allowed_parts is not None:
-                            self._mask_grads_for_group(accum_allowed_parts)
+                    self._mask_grads_for_group(cur_allowed)
+
+                # Debug gradient norms right after masking (only at print frequency)
+                if (batch_idx + 1) % cfg.print_freq == 0 or len(self.train_loader) < cfg.print_freq:
+                    self._debug_grad_norms(cur_group)
+
+                accum_k += 1
+
+                # 누적창 종료 조건: accum_step 도달 또는 마지막 배치
+                if (accum_k % cfg.accum_step == 0) or (batch_idx + 1 == num_batches):
+                    # 배치별 즉시 마스킹을 이미 했으므로, 여기서는 step만 수행
+                    try:
+                        gc = float(getattr(cfg, "grad_clip", 0.0) or 0.0)
+                    except Exception:
+                        gc = 0.0
+                    if cfg.prec_train == "amp":
+                        if gc > 0.0:
+                            try:
+                                self.scaler.unscale_(self.optim)
+                                torch.nn.utils.clip_grad_norm_(self.tuner.parameters(), max_norm=gc)
+                            except Exception:
+                                pass
+                        self.scaler.step(self.optim)
+                        self.scaler.update()
+                    else:
+                        if gc > 0.0:
+                            try:
+                                torch.nn.utils.clip_grad_norm_(self.tuner.parameters(), max_norm=gc)
+                            except Exception:
+                                pass
                         self.optim.step()
-                        self.optim.zero_grad()
-                        accum_allowed_parts = None
+                    self.optim.zero_grad(set_to_none=True)
+                    accum_k = 0
 
                 with torch.no_grad():
                     pred = logit.argmax(dim=1)
@@ -820,22 +1236,46 @@ class Trainer:
                     eta_seconds = batch_time.avg * nb_remain
                     eta = str(datetime.timedelta(seconds=int(eta_seconds)))
                     
-                    info = []
-                    info += [f"epoch [{epoch_idx + 1}/{num_epochs}]"]
-                    info += [f"batch [{batch_idx + 1}/{num_batches}]"]
-                    info += [f"time {batch_time.val:.3f} ({batch_time.avg:.3f})"]
-                    info += [f"loss {loss_meter.val:.4f} ({loss_meter.avg:.4f})"]
-                    info += [f"acc {acc_meter.val:.2f} ({acc_meter.avg:.2f})"]
-                    info += [f"(mean {mean_acc:.2f} many {many_acc:.2f} med {med_acc:.2f} few {few_acc:.2f})"]
-                    info += [f"lr {current_lr:.4e}"]
-                    info += [f"eta {eta}"]
-                    print(" ".join(info))
+                    # Build logging info split across two lines
+                    line1 = []
+                    line1 += [f"epoch [{epoch_idx + 1}/{num_epochs}]"]
+                    line1 += [f"batch [{batch_idx + 1}/{num_batches}]"]
+                    line1 += [f"time {batch_time.val:.3f} ({batch_time.avg:.3f})"]
+                    line1 += [f"loss {loss_meter.val:.4f} ({loss_meter.avg:.4f})"]
+                    line1 += [f"acc {acc_meter.val:.2f} ({acc_meter.avg:.2f})"]
+
+                    line2 = []
+                    line2 += [
+                        f"(mean {mean_acc:.2f} many {many_acc:.2f} med {med_acc:.2f} few {few_acc:.2f})"
+                    ]
+                    line2 += [f"lr {current_lr:.4e}"]
+                    line2 += [f"eta {eta}"]
+
+                    # Log MoE expert-group activation ratios (tail vs head), only when LoRA-MoE is active
+                    moe_stats = self._collect_moe_activation_stats()
+                    if moe_stats is not None:
+                        tm = moe_stats.get("tail_mass", None)
+                        ts = moe_stats.get("tail_sel", None)
+                        if tm is not None and ts is not None:
+                            line2 += [f"moe(tail_mass {tm:.3f} tail_sel {ts:.3f})"]
+
+                    print(" ".join(line1))
+                    print(" ".join(line2))
                     sys.stdout.flush()
 
-                    groups_in_batch = { self.cls_to_group[int(y.item())] for y in label.view(-1) }
-                    print(f"[chk] epoch={epoch_idx} batch={batch_idx} groups_in_batch={sorted(list(groups_in_batch))}")
-                    # 단일 그룹 보장 어서션 (깨지면 예외 발생)
-                    assert len(groups_in_batch) == 1, "이 배치는 여러 그룹이 섞였습니다 (GroupBatchSampler가 꺼졌거나 labels가 없음)"
+                    # 그룹 정보 출력 (이미 위에서 계산된 using_group_batch 사용)
+                    if using_group_batch:
+                        # GroupBatchSampler 사용 시에만 단일 그룹 검증
+                        if len(groups_in_batch) > 1:
+                            print(f"[warn] Mixed groups in GroupBatchSampler at epoch={epoch_idx} batch={batch_idx}: {sorted(list(groups_in_batch))}")
+                            print("")
+                        else:
+                            print(f"[chk] GroupBatch epoch={epoch_idx} batch={batch_idx} groups_in_batch={sorted(list(groups_in_batch))} → {cur_group}")
+                            print("")
+                    else:
+                        # 표준 DataLoader 사용 시 - 혼합 그룹이 정상
+                        print(f"[chk] StandardBatch epoch={epoch_idx} batch={batch_idx} groups_in_batch={sorted(list(groups_in_batch))} → {cur_group}")
+                        print("")
 
                 iter_idx = epoch_idx * num_batches + batch_idx
                 tb_writer.add_scalar("train/lr", current_lr, iter_idx)
@@ -847,6 +1287,18 @@ class Trainer:
                 tb_writer.add_scalar("train/many_acc", many_acc, iter_idx)
                 tb_writer.add_scalar("train/med_acc", med_acc, iter_idx)
                 tb_writer.add_scalar("train/few_acc", few_acc, iter_idx)
+
+                # TensorBoard: MoE activation ratios if available
+                moe_stats = self._collect_moe_activation_stats()
+                if moe_stats is not None:
+                    if "tail_mass" in moe_stats:
+                        tb_writer.add_scalar("train/moe_tail_mass", moe_stats["tail_mass"], iter_idx)
+                    if "head_mass" in moe_stats:
+                        tb_writer.add_scalar("train/moe_head_mass", moe_stats["head_mass"], iter_idx)
+                    if "tail_sel" in moe_stats:
+                        tb_writer.add_scalar("train/moe_tail_sel", moe_stats["tail_sel"], iter_idx)
+                    if "head_sel" in moe_stats:
+                        tb_writer.add_scalar("train/moe_head_sel", moe_stats["head_sel"], iter_idx)
 
                 end = time.time()
             
@@ -864,6 +1316,19 @@ class Trainer:
             if save_every > 0 and ((epoch_idx + 1) % save_every == 0):
                 fname = f"checkpoint_epoch{epoch_idx + 1:03d}.pth.tar"
                 self.save_model(self.cfg.output_dir, filename=fname)
+
+            # Run validation at epoch end (on val split) and log to TB
+            try:
+                vm = self._validate_epoch(epoch_idx, tb_writer)
+                if isinstance(vm, dict):
+                    # accumulate for figure
+                    val_hist["acc"].append(vm.get("acc", 0.0))
+                    val_hist["mean"].append(vm.get("mean_acc", 0.0))
+                    val_hist["many"].append(vm.get("many_acc", 0.0))
+                    val_hist["med"].append(vm.get("med_acc", 0.0))
+                    val_hist["few"].append(vm.get("few_acc", 0.0))
+            except Exception as e:
+                warnings.warn(f"[val] epoch-end validation failed: {e}")
         
         print("Finish training")
         # show elapsed time
@@ -873,6 +1338,12 @@ class Trainer:
         
         # save model
         self.save_model(cfg.output_dir)
+
+        # Save a figure of val head/mid/tail accuracies across epochs
+        try:
+            self._save_val_curve(val_hist, cfg.output_dir)
+        except Exception as e:
+            warnings.warn(f"[val-plot] failed to save validation accuracy figure: {e}")
 
         # close writer
         tb_writer.close()
@@ -892,6 +1363,12 @@ class Trainer:
         print(f"Evaluate on the test set")
 
         evaluator = Evaluator()
+        # Router accuracy accumulators (aggregated across MoE modules and batches)
+        router_acc = {
+            'tail': {'correct': 0, 'total': 0, 'sel_sum': 0.0, 'sel_items': 0},
+            'mid':  {'correct': 0, 'total': 0, 'sel_sum': 0.0, 'sel_items': 0},
+            'head': {'correct': 0, 'total': 0, 'sel_sum': 0.0, 'sel_items': 0},
+        }
 
         if cfg.classifier:
             model_args = {"use_classifier": True}
@@ -914,7 +1391,239 @@ class Trainer:
 
             evaluator.process(logit, label)
 
+            # Accumulate router assignment accuracy for this batch
+            try:
+                batch_stats = self._collect_router_batch_accuracy(label)
+                if isinstance(batch_stats, dict):
+                    for g in ('tail','mid','head'):
+                        for k in ('correct','total'):
+                            router_acc[g][k] += int(batch_stats[g][k])
+                        router_acc[g]['sel_sum'] += float(batch_stats[g]['sel_sum'])
+                        router_acc[g]['sel_items'] += int(batch_stats[g]['sel_items'])
+            except Exception:
+                pass
+
         evaluator.evaluate(self.many_classes, self.med_classes, self.few_classes)
+
+        # Report router assignment accuracy at the end of testing
+        try:
+            tail_k = int(getattr(self.cfg, "router_aux_tail_k", 0) or 0)
+            def _pct(a, b):
+                return (100.0 * float(a) / float(b)) if b > 0 else 0.0
+            def _avg(a, b):
+                return (float(a) / float(b)) if b > 0 else 0.0
+
+            tail_acc = _pct(router_acc['tail']['correct'], router_acc['tail']['total'])
+            mid_acc  = _pct(router_acc['mid']['correct'],  router_acc['mid']['total'])
+            head_acc = _pct(router_acc['head']['correct'], router_acc['head']['total'])
+            front_acc = _pct(router_acc['mid']['correct'] + router_acc['head']['correct'],
+                             router_acc['mid']['total'] + router_acc['head']['total'])
+            overall_acc = _pct(router_acc['tail']['correct'] + router_acc['mid']['correct'] + router_acc['head']['correct'],
+                               router_acc['tail']['total'] + router_acc['mid']['total'] + router_acc['head']['total'])
+
+            tail_sel = _avg(router_acc['tail']['sel_sum'], router_acc['tail']['sel_items'])
+            mid_sel  = _avg(router_acc['mid']['sel_sum'],  router_acc['mid']['sel_items'])
+            head_sel = _avg(router_acc['head']['sel_sum'], router_acc['head']['sel_items'])
+            front_sel = _avg(router_acc['mid']['sel_sum'] + router_acc['head']['sel_sum'],
+                             router_acc['mid']['sel_items'] + router_acc['head']['sel_items'])
+
+            print(f"* Router assignment accuracy (majority of top-k, tail_k={tail_k})")
+            print(f"  - Tail → back experts: {tail_acc:.2f}%  (avg sel ratio: {tail_sel:.3f})")
+            print(f"  - Mid  → front experts: {mid_acc:.2f}%  (avg sel ratio: {mid_sel:.3f})")
+            print(f"  - Head → front experts: {head_acc:.2f}%  (avg sel ratio: {head_sel:.3f})")
+            print(f"  - Front (Head+Mid) acc: {front_acc:.2f}%  (avg sel ratio: {front_sel:.3f})")
+            print(f"  - Overall router acc:   {overall_acc:.2f}%")
+        except Exception:
+            pass
+
+        # Final summary line with output directory and experiment name for quick identification
+        try:
+            out_dir = str(getattr(self.cfg, "output_dir", "")).strip()
+            exp_name = str(getattr(self.cfg, "exp_name", "")).strip()
+            if out_dir and exp_name:
+                print(f"[done] output_dir={out_dir} exp_name={exp_name}")
+            elif out_dir:
+                print(f"[done] output_dir={out_dir}")
+            elif exp_name:
+                print(f"[done] exp_name={exp_name}")
+        except Exception:
+            pass
+
+    def _validate_epoch(self, epoch_idx: int, tb_writer: SummaryWriter):
+        """Evaluate on validation (self.test_loader) and log to TensorBoard.
+        Returns a dict with keys: acc, mean_acc, many_acc, med_acc, few_acc.
+        """
+        cfg = self.cfg
+        was_training = self.tuner.training
+        self.tuner.eval()
+
+        # Build eval args
+        if cfg.classifier:
+            model_args = {"use_classifier": True}
+        else:
+            text = self.generate_class_prompts()
+            with torch.no_grad():
+                text = self.compute_class_features(text)
+            model_args = {"text": text, "is_text_feature": True}
+
+        num_classes = int(self.num_classes)
+        per_correct = [0] * num_classes
+        per_total = [0] * num_classes
+        total_correct = 0
+        total_seen = 0
+
+        use_amp = (cfg.prec_train == "amp" and torch.cuda.is_available())
+
+        with torch.no_grad():
+            for image, label in tqdm(self.test_loader, ascii=True, desc=f"Val@{epoch_idx + 1}"):
+                image = image.to(self.device)
+                label = label.to(self.device)
+                if use_amp:
+                    with torch.autocast(device_type="cuda"):
+                        if cfg.tte:
+                            logit = torch.stack([self.model(image=x, **model_args) for x in image.unbind(dim=1)]).mean(dim=0)
+                        else:
+                            logit = self.model(image=image, **model_args)
+                else:
+                    if cfg.tte:
+                        logit = torch.stack([self.model(image=x, **model_args) for x in image.unbind(dim=1)]).mean(dim=0)
+                    else:
+                        logit = self.model(image=image, **model_args)
+
+                pred = logit.argmax(dim=1)
+                total_correct += int(pred.eq(label).sum().item())
+                total_seen += int(label.numel())
+                for p, y in zip(pred, label):
+                    yi = int(y.item())
+                    per_total[yi] += 1
+                    if int(p.item()) == yi:
+                        per_correct[yi] += 1
+
+        overall = 100.0 * float(total_correct) / float(max(1, total_seen))
+
+        observed = [i for i in range(num_classes) if per_total[i] > 0]
+        if observed:
+            cls_accs = torch.tensor([100.0 * per_correct[i] / per_total[i] for i in observed], dtype=torch.float)
+            mean_acc = float(cls_accs.mean().item())
+        else:
+            mean_acc = 0.0
+
+        def _group_mean(idx_tensor):
+            if idx_tensor is None:
+                return 0.0
+            idx_list = idx_tensor.view(-1).tolist() if torch.is_tensor(idx_tensor) else list(idx_tensor)
+            idx_set = set(int(i) for i in idx_list)
+            vals = [100.0 * per_correct[i] / per_total[i] for i in observed if i in idx_set]
+            return float(sum(vals) / len(vals)) if len(vals) > 0 else 0.0
+
+        many_acc = _group_mean(self.many_classes)
+        med_acc  = _group_mean(self.med_classes)
+        few_acc  = _group_mean(self.few_classes)
+
+        print(f"[val] epoch {epoch_idx + 1}: acc {overall:.2f} mean {mean_acc:.2f} many {many_acc:.2f} med {med_acc:.2f} few {few_acc:.2f}")
+
+        step = epoch_idx + 1
+        try:
+            tb_writer.add_scalar("val/acc", overall, step)
+            tb_writer.add_scalar("val/mean_acc", mean_acc, step)
+            tb_writer.add_scalar("val/many_acc", many_acc, step)
+            tb_writer.add_scalar("val/med_acc", med_acc, step)
+            tb_writer.add_scalar("val/few_acc", few_acc, step)
+        except Exception:
+            pass
+
+        if was_training:
+            self.tuner.train()
+
+        return {"acc": overall, "mean_acc": mean_acc, "many_acc": many_acc, "med_acc": med_acc, "few_acc": few_acc}
+
+    def _save_val_curve(self, val_hist: dict, out_dir: str, fname: str = "val_group_accuracy.png"):
+        """Save a PNG figure of validation accuracies (head/mid/tail) over epochs."""
+        try:
+            import matplotlib
+            matplotlib.use("Agg")  # headless backend
+            import matplotlib.pyplot as plt
+        except Exception as e:
+            raise RuntimeError("matplotlib is required to save validation accuracy figure. Try: pip install matplotlib") from e
+
+        xs = list(range(1, len(val_hist.get("few", [])) + 1))
+        if len(xs) == 0:
+            return
+
+        plt.figure(figsize=(8, 5))
+        # head/mid/tail correspond to many/med/few in our buckets
+        if len(val_hist.get("many", [])) == len(xs):
+            plt.plot(xs, val_hist["many"], label="Head (Many)")
+        if len(val_hist.get("med", [])) == len(xs):
+            plt.plot(xs, val_hist["med"], label="Mid")
+        if len(val_hist.get("few", [])) == len(xs):
+            plt.plot(xs, val_hist["few"], label="Tail (Few)")
+        # Optionally plot mean/overall lightly
+        if len(val_hist.get("mean", [])) == len(xs):
+            plt.plot(xs, val_hist["mean"], label="Mean (per-class)", linestyle="--", alpha=0.7)
+        if len(val_hist.get("acc", [])) == len(xs):
+            plt.plot(xs, val_hist["acc"], label="Overall", linestyle=":", alpha=0.7)
+
+        plt.xlabel("Epoch")
+        plt.ylabel("Accuracy (%)")
+        # Use experiment name as title when available; fallback to default
+        try:
+            exp_title = getattr(self.cfg, "exp_name", None)
+            if isinstance(exp_title, str) and len(exp_title.strip()) > 0:
+                plt.title(exp_title)
+            else:
+                plt.title("Validation Accuracy by Group")
+        except Exception:
+            plt.title("Validation Accuracy by Group")
+        
+        # Fixed y-axis range: 30-90 with grid lines at 40,50,60,70,80,90
+        plt.ylim(30, 90)
+        plt.yticks([30, 40, 50, 60, 70, 80, 90])
+        plt.grid(True, linestyle="--", alpha=0.4)
+        # Add horizontal grid lines at specific y values
+        for y_val in [40, 50, 60, 70, 80, 90]:
+            plt.axhline(y=y_val, color='gray', linestyle='--', alpha=0.3, linewidth=0.5)
+        
+        plt.legend()
+
+        import os
+        save_path = os.path.join(out_dir, fname)
+        plt.savefig(save_path, bbox_inches="tight")
+        plt.close()
+        print(f"[val-plot] saved figure to {save_path}")
+
+    def _debug_grad_norms(self, current_group=None):
+        """Debug gradient norms for U/V, diagonal, and classifier parameters"""
+        import math
+        norms = {"uv":0.0, "diag":0.0, "classifier":0.0, "router":0.0}
+        param_details = []
+        
+        for n, p in self.tuner.named_parameters():
+            if p.grad is None: 
+                param_details.append(f"{n}: grad=None")
+                continue
+            g2 = p.grad.detach().float().pow(2).sum().item()
+            if ".router." in n:
+                norms["router"] += g2
+                param_details.append(f"{n}: router, norm={math.sqrt(g2):.3e}")
+            elif n.endswith(".U") or n.endswith(".V"):
+                norms["uv"] += g2
+                param_details.append(f"{n}: UV, norm={math.sqrt(g2):.3e}")
+            elif n.endswith(".s") or ("diag" in n) or ("singular" in n):
+                norms["diag"] += g2
+                param_details.append(f"{n}: diag, norm={math.sqrt(g2):.3e}")
+            elif "classifier" in n:
+                norms["classifier"] += g2
+                param_details.append(f"{n}: classifier, norm={math.sqrt(g2):.3e}")
+            else:
+                param_details.append(f"{n}: other, norm={math.sqrt(g2):.3e}")
+        
+        for k in norms: 
+            norms[k] = math.sqrt(norms[k])
+        
+        group_info = f" group={current_group}" if current_group else ""
+        print(f"[gradnorm]{group_info} uv={norms['uv']:.3e} diag={norms['diag']:.3e} router={norms['router']:.3e} cls={norms['classifier']:.3e}")
+        
 
     def save_model(self, directory, filename: str = None):
         tuner_dict = self.tuner.state_dict()
@@ -959,6 +1668,8 @@ class Trainer:
         Tail 그룹은 뒤쪽 k개 expert를, Head 그룹은 앞쪽 (E-k) expert를 사용하도록 유도하는 보조 손실.
         - 각 MoE 모듈이 저장한 last_gate([T,E])와 last_shape([L,N,D])를 활용
         - CLS 토큰(토큰 0)의 gate만 사용하여 샘플별 손실 계산
+        - router_aux_group_weights: 그룹별 스케일(head/mid/tail)을 곱해 가중 평균 (cfg에 dict로 지정)
+            예) router_aux_group_weights: {tail: 1.0, mid: 0.3, head: 0.1}
         """
         # 모델에 모듈이 있을 경우 모듈, 없을 경우 모델 참조
         model_ref = self.model.module if hasattr(self.model, "module") else self.model
@@ -1011,16 +1722,252 @@ class Trainer:
             else:
                 continue
 
-            # 샘플별 허용 마스크 적용 후, 비허용 확률 질량의 평균을 손실로 사용
+            # 샘플별 허용 마스크 적용 후, 그룹별 가중치로 비허용 질량의 가중 평균을 손실로 사용
             allowed = torch.stack([tail_mask if (g == "tail") else head_mask for g in groups], dim=0).to(cls_gate.device)
             disallowed = ~allowed
-            loss_i = (cls_gate * disallowed).sum(dim=1).mean()
+            per_sample_penalty = (cls_gate * disallowed).sum(dim=1)  # [N]
+
+            # 그룹별 가중치 로드 (없으면 1.0). 'few'->'tail', 'many'->'head'
+            gw_cfg = getattr(self.cfg, "router_aux_group_weights", None)
+            gw_map = dict(gw_cfg) if isinstance(gw_cfg, dict) else {}
+            default_w = float(gw_map.get("__default__", 1.0))
+            synonyms = {"few": "tail", "many": "head"}
+            weights = []
+            for g in groups:
+                key = synonyms.get(g, g)
+                w = float(gw_map.get(key, default_w))
+                weights.append(w)
+            weights = torch.tensor(weights, device=cls_gate.device, dtype=cls_gate.dtype)
+
+            denom = weights.sum().clamp_min(1e-12)
+            loss_i = (per_sample_penalty * weights).sum() / denom
             total_loss = loss_i if total_loss is None else (total_loss + loss_i)
             n_terms += 1
 
         if total_loss is None or n_terms == 0:
             return torch.tensor(0.0, device=self.device)
         return total_loss / float(n_terms)
+
+    def _collect_moe_activation_stats(self):
+        """
+        Compute activation ratios between expert groups (tail vs head) across all MoE-LoRA modules.
+        - Tail group: last k experts, where k = cfg.router_aux_tail_k
+        - Head group: remaining experts (front E-k)
+        Uses CLS-token gates saved in each MoE module (last_gate/last_shape), which already reflect top-k masking.
+        Returns dict with averaged ratios across modules or None if LoRA-MoE is inactive.
+        """
+        # Determine if any MoE-LoRA present
+        model_ref = self.model.module if hasattr(self.model, "module") else self.model
+        tail_k = int(getattr(self.cfg, "router_aux_tail_k", 0) or 0)
+        if tail_k <= 0:
+            return None
+
+        import torch
+        from models.modules import MoESVDLoRA, MoELoRA
+
+        mass_tail_vals = []
+        mass_head_vals = []
+        sel_tail_vals = []
+        sel_head_vals = []
+
+        found = False
+        for m in model_ref.modules():
+            if not isinstance(m, (MoESVDLoRA, MoELoRA)):
+                continue
+            gate = getattr(m, "last_gate", None)  # [T,E] after top-k masking/re-normalization
+            last_shape = getattr(m, "last_shape", None)
+            if gate is None or last_shape is None:
+                continue
+            found = True
+            E = gate.shape[-1]
+            if E <= 0:
+                continue
+
+            # Masks for head/tail expert groups
+            k = min(max(tail_k, 0), E)
+            tail_mask = torch.zeros(E, device=gate.device, dtype=torch.bool)
+            head_mask = torch.zeros(E, device=gate.device, dtype=torch.bool)
+            if k > 0:
+                tail_mask[-k:] = True
+            if E - k > 0:
+                head_mask[:E - k] = True
+
+            # Reshape to [L,N,E] and use CLS gates [N,E] where possible
+            cls_gate = None
+            if isinstance(last_shape, torch.Size) or isinstance(last_shape, tuple):
+                if len(last_shape) == 3:
+                    L, N, _ = last_shape
+                    try:
+                        cls_gate = gate.view(L, N, E)[0]  # [N,E]
+                    except Exception:
+                        cls_gate = None
+                elif len(last_shape) == 2:
+                    # [N,D] case: treat as single-token
+                    N = last_shape[0]
+                    try:
+                        cls_gate = gate.view(N, E)
+                    except Exception:
+                        cls_gate = None
+
+            if cls_gate is None:
+                continue
+
+            # Probability mass to each group (averaged over batch)
+            tail_mass = (cls_gate[:, tail_mask].sum(dim=1)).mean().item() if k > 0 else 0.0
+            head_mass = (cls_gate[:, head_mask].sum(dim=1)).mean().item() if (E - k) > 0 else 0.0
+            mass_tail_vals.append(tail_mass)
+            mass_head_vals.append(head_mass)
+
+            # Selection ratio based on top-k mask (gate>0 after top-k)
+            top_k = int(getattr(m, "top_k", 0) or 0)
+            if top_k <= 0:
+                # If no top-k, approximate selection ratio by mass (acts similarly)
+                sel_tail = tail_mass
+                sel_head = head_mass
+            else:
+                sel_mask = (cls_gate > 0)
+                sel_tail = sel_mask[:, tail_mask].sum(dim=1).float().div_(float(top_k)).mean().item()
+                sel_head = sel_mask[:, head_mask].sum(dim=1).float().div_(float(top_k)).mean().item()
+
+            sel_tail_vals.append(sel_tail)
+            sel_head_vals.append(sel_head)
+
+        if not found or len(mass_tail_vals) == 0:
+            return None
+
+        # Average across MoE modules
+        def _avg(lst):
+            return float(sum(lst) / len(lst)) if lst else 0.0
+
+        return {
+            "tail_mass": _avg(mass_tail_vals),
+            "head_mass": _avg(mass_head_vals),
+            "tail_sel": _avg(sel_tail_vals),
+            "head_sel": _avg(sel_head_vals),
+        }
+
+    def _collect_router_batch_accuracy(self, labels: torch.Tensor):
+        """
+        Compute router assignment correctness for the current forward pass using saved gates.
+        - Tail samples are expected to select majority of experts from the tail set (last k).
+        - Head/Mid samples are expected to select majority from the head set (front E-k).
+        Majority is defined by top-k selection if available; otherwise by mass (>0.5).
+
+        Returns per-group stats aggregated across MoE modules in this batch:
+          {
+            'tail': {'correct': int, 'total': int, 'sel_sum': float, 'sel_items': int},
+            'mid':  {...},
+            'head': {...},
+          }
+        """
+        stats = {
+            'tail': {'correct': 0, 'total': 0, 'sel_sum': 0.0, 'sel_items': 0},
+            'mid':  {'correct': 0, 'total': 0, 'sel_sum': 0.0, 'sel_items': 0},
+            'head': {'correct': 0, 'total': 0, 'sel_sum': 0.0, 'sel_items': 0},
+        }
+
+        model_ref = self.model.module if hasattr(self.model, "module") else self.model
+        tail_k = int(getattr(self.cfg, "router_aux_tail_k", 0) or 0)
+        if tail_k < 0:
+            tail_k = 0
+
+        # Labels -> group names
+        groups = [self.cls_to_group[int(y.item())] for y in labels.view(-1)]
+
+        for m in model_ref.modules():
+            if not isinstance(m, (MoESVDLoRA, MoELoRA)):
+                continue
+            gate = getattr(m, "last_gate", None)
+            last_shape = getattr(m, "last_shape", None)
+            if gate is None or last_shape is None:
+                continue
+
+            E = int(gate.shape[-1])
+            if E <= 0:
+                continue
+            k = min(max(tail_k, 0), E)
+            tail_mask = torch.zeros(E, device=gate.device, dtype=torch.bool)
+            head_mask = torch.zeros(E, device=gate.device, dtype=torch.bool)
+            if k > 0:
+                tail_mask[-k:] = True
+            if E - k > 0:
+                head_mask[:E - k] = True
+
+            # Reshape to [N,E] CLS gate
+            cls_gate = None
+            if isinstance(last_shape, torch.Size) or isinstance(last_shape, tuple):
+                if len(last_shape) == 3:
+                    L, N, _ = last_shape
+                    try:
+                        cls_gate = gate.view(L, N, E)[0]
+                    except Exception:
+                        cls_gate = None
+                elif len(last_shape) == 2:
+                    N = last_shape[0]
+                    try:
+                        cls_gate = gate.view(N, E)
+                    except Exception:
+                        cls_gate = None
+            if cls_gate is None:
+                continue
+
+            top_k = int(getattr(m, "top_k", 0) or 0)
+            if top_k > 0:
+                sel_mask = (cls_gate > 0)  # after top-k gating
+                need = (top_k + 1) // 2  # majority threshold
+                # Per-sample counts
+                sel_tail_cnt = sel_mask[:, tail_mask].sum(dim=1) if k > 0 else torch.zeros(cls_gate.size(0), device=cls_gate.device)
+                sel_head_cnt = sel_mask[:, head_mask].sum(dim=1) if (E - k) > 0 else torch.zeros(cls_gate.size(0), device=cls_gate.device)
+                tail_ratio = (sel_tail_cnt.float() / float(max(top_k,1))) if k > 0 else torch.zeros_like(sel_tail_cnt, dtype=torch.float)
+                head_ratio = (sel_head_cnt.float() / float(max(top_k,1))) if (E - k) > 0 else torch.zeros_like(sel_head_cnt, dtype=torch.float)
+
+                for i, gname in enumerate(groups):
+                    if gname == 'tail':
+                        stats['tail']['total'] += 1
+                        stats['tail']['sel_sum'] += float(tail_ratio[i].item())
+                        stats['tail']['sel_items'] += 1
+                        if int(sel_tail_cnt[i].item()) >= need:
+                            stats['tail']['correct'] += 1
+                    elif gname == 'mid':
+                        stats['mid']['total'] += 1
+                        stats['mid']['sel_sum'] += float(head_ratio[i].item())
+                        stats['mid']['sel_items'] += 1
+                        if int(sel_head_cnt[i].item()) >= need:
+                            stats['mid']['correct'] += 1
+                    else:  # head and others
+                        stats['head']['total'] += 1
+                        stats['head']['sel_sum'] += float(head_ratio[i].item())
+                        stats['head']['sel_items'] += 1
+                        if int(sel_head_cnt[i].item()) >= need:
+                            stats['head']['correct'] += 1
+            else:
+                # Use mass (>0.5) as majority proxy when no top-k
+                tail_mass = cls_gate[:, tail_mask].sum(dim=1) if k > 0 else torch.zeros(cls_gate.size(0), device=cls_gate.device)
+                head_mass = cls_gate[:, head_mask].sum(dim=1) if (E - k) > 0 else torch.zeros(cls_gate.size(0), device=cls_gate.device)
+                for i, gname in enumerate(groups):
+                    if gname == 'tail':
+                        stats['tail']['total'] += 1
+                        ratio = float(tail_mass[i].item())
+                        stats['tail']['sel_sum'] += ratio
+                        stats['tail']['sel_items'] += 1
+                        if ratio >= 0.5:
+                            stats['tail']['correct'] += 1
+                    elif gname == 'mid':
+                        stats['mid']['total'] += 1
+                        ratio = float(head_mass[i].item())
+                        stats['mid']['sel_sum'] += ratio
+                        stats['mid']['sel_items'] += 1
+                        if ratio >= 0.5:
+                            stats['mid']['correct'] += 1
+                    else:
+                        stats['head']['total'] += 1
+                        ratio = float(head_mass[i].item())
+                        stats['head']['sel_sum'] += ratio
+                        stats['head']['sel_items'] += 1
+                        if ratio >= 0.5:
+                            stats['head']['correct'] += 1
+
+        return stats
 
     # 그룹 정책: 클래스→그룹, 그룹→허용 파트/손실스케일
     def _build_group_policies(self):
@@ -1136,8 +2083,12 @@ class Trainer:
                     cls_to_group[idx] = rest_group
 
         # 그룹 → 허용 파트 집합
-        # 파트 키: "U","V","s","router","classifier"
-        all_parts = {"U","V","s","router","classifier"}
+        # 파트 키:
+        #  - LoRA SVD 파트: "U","V","s"
+        #  - Router 전체: "router"
+        #  - Router의 SVD 파트(옵션): "router.U","router.V","router.s"
+        #  - 분류기: "classifier"
+        all_parts = {"U","V","s","router","router.U","router.V","router.s","classifier"}
         group_allowed = {}
         for gname in set(cls_to_group) | set(policies.keys()):
             allowed = policies.get(gname, list(all_parts))
@@ -1145,6 +2096,12 @@ class Trainer:
         # mid 그룹이 명시적으로 정책에 없으면 head와 동일한 규칙을 적용
         if ("mid" in group_allowed) and ("mid" not in (policies.keys() if isinstance(policies, dict) else [])):
             group_allowed["mid"] = set(group_allowed.get("head", set(all_parts)))
+
+        # 표준 DataLoader 사용 시 혼합 그룹에 대한 기본 정책 (head 정책 사용)
+        group_allowed["__mixed__"] = set(group_allowed.get("head", set(all_parts)))
+        
+        # tail_alone 모드용 정책 (head 정책을 자동으로 사용)
+        group_allowed["head_mid_mixed"] = set(group_allowed.get("head", set(all_parts)))
 
         # 그룹 → 손실 스케일
         group_scale = defaultdict(lambda: 1.0)
@@ -1174,12 +2131,27 @@ class Trainer:
             if p.grad is None:
                 continue
             part = None
-            if n.endswith(".U"): part = "U"
-            elif n.endswith(".V"): part = "V"
-            elif n.endswith(".s"): part = "s"
-            elif ".router." in n: part = "router"
-            if part is not None and part not in allowed_parts:
-                p.grad.zero_()
+            # Router 세부 파트 우선 식별 (svd 라우터일 때만 존재)
+            if ".router." in n:
+                if n.endswith(".U"):
+                    part = "router.U"
+                elif n.endswith(".V"):
+                    part = "router.V"
+                elif n.endswith(".s"):
+                    part = "router.s"
+                else:
+                    part = "router"  # linear/cosine 가중치/바이어스 등
+            else:
+                # 일반 LoRA SVD 파트
+                if n.endswith(".U"): part = "U"
+                elif n.endswith(".V"): part = "V"
+                elif n.endswith(".s"): part = "s"
+            if part is not None:
+                # 'router'가 허용되면 라우터의 모든 하위 파트(router.U/V/s)도 허용으로 간주
+                if part.startswith("router.") and ("router" in allowed_parts):
+                    continue
+                if part not in allowed_parts:
+                    p.grad.zero_()
         # classifier
         model_ref = self.model.module if hasattr(self.model, "module") else self.model
         if not hasattr(model_ref, "classifier"):
@@ -1189,3 +2161,31 @@ class Trainer:
                 continue
             if "classifier" not in allowed_parts:
                 p.grad.zero_()
+
+    def _set_classifier_trainable(self, enabled: bool):
+        """Enable/disable classifier parameter training (requires_grad) safely across locations.
+        Looks for classifier under tuner, model, or image_encoder, and toggles requires_grad.
+        """
+        targets = []
+        # 1) tuner
+        clf = getattr(self.tuner, "classifier", None)
+        if clf is not None:
+            targets.append(clf)
+        # 2) model or model.image_encoder
+        model_ref = self.model.module if hasattr(self.model, "module") else self.model
+        if hasattr(model_ref, "classifier") and model_ref.classifier is not None:
+            targets.append(model_ref.classifier)
+        if hasattr(model_ref, "image_encoder") and hasattr(model_ref.image_encoder, "classifier") and model_ref.image_encoder.classifier is not None:
+            targets.append(model_ref.image_encoder.classifier)
+
+        toggled = False
+        for mod in targets:
+            try:
+                for p in mod.parameters():
+                    p.requires_grad_(enabled)
+                toggled = True
+            except Exception:
+                pass
+        if toggled:
+            state = "ENABLED" if enabled else "DISABLED"
+            print(f"[info] classifier training {state}")

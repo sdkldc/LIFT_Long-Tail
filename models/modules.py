@@ -23,19 +23,21 @@ class NonHalfLayerNorm(nn.LayerNorm):
 
 
 class LoRA(nn.Module):
-    def __init__(self, in_dim, bottle_dim, out_dim=None, dtype=None, device=None):
+    def __init__(self, in_dim, bottle_dim, out_dim=None, dtype=None, device=None, dropout=0.0):
         super().__init__()
         out_dim = in_dim if out_dim is None else out_dim
 
         self.down = nn.Parameter(torch.zeros(in_dim, bottle_dim, dtype=dtype, device=device))
         self.up = nn.Parameter(torch.zeros(bottle_dim, out_dim, dtype=dtype, device=device))
         self.scale = 1.0 / bottle_dim
+        self.dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
         
         nn.init.kaiming_uniform_(self.down, a=math.sqrt(5))
         nn.init.zeros_(self.up)
 
     def forward(self, x):
         x = x @ self.down
+        x = self.dropout(x)  # 중간 활성화에 드롭아웃 적용
         x = x @ self.up
         x = x * self.scale
         return x
@@ -116,7 +118,7 @@ class MoELoRA(nn.Module):
         self.r = r            # LoRA RANK
         self.num_experts = num_experts  # LoRA expert 개수
         self.top_k = top_k              # 라우팅 상위 k
-        self.scale = alpha / max(1, r)  # LoRA 기본 스케일
+        self.scale = alpha # / max(1, r)  # LoRA 기본 스케일, PISSA 기반이므로 사용하지 않는다
 
         # experts: LoRA(A,B) 쌍을 expert 수만큼
         self.A = nn.ModuleList([nn.Linear(in_dim, r, bias=False, dtype=dtype, device=device) for _ in range(num_experts)])
@@ -241,21 +243,22 @@ def svd_init_moe_lora(moe: nn.Module, W_in_out: torch.Tensor, scale: float = 1e-
                 moe.B[e].weight.add_(torch.randn_like(moe.B[e].weight) * noise_std)
  
 class SVDLoRA(nn.Module): # diag_only = True 시 Diagonal matrix 만 학습
-    def __init__(self, in_dim: int, out_dim: int, r: int, alpha: float = 1.0, dtype=None, device=None, diag_only: bool = False):
+    def __init__(self, in_dim: int, out_dim: int, r: int, alpha: float = 1.0, dtype=None, device=None, diag_only: bool = False, dropout: float = 0.0):
         super().__init__()
         self.in_dim = in_dim
         self.out_dim = out_dim
         self.r = r
-        self.scale = alpha / max(1, r)
+        self.scale = alpha # / max(1, r) PISSA 기반이므로 사용하지 않는다 
 
         # U: [in_dim, r], s: [r], V: [out_dim, r]
         self.U = nn.Parameter(torch.empty(in_dim, r, dtype=dtype, device=device))
         self.s = nn.Parameter(torch.empty(r, dtype=dtype, device=device))        # Diagonal matrix
         self.V = nn.Parameter(torch.empty(out_dim, r, dtype=dtype, device=device))
+        self.dropout = nn.Dropout(p=dropout) if dropout > 0.0 else nn.Identity()
 
         # 기본 초기화
         nn.init.kaiming_uniform_(self.U, a=math.sqrt(5))
-        nn.init.zeros_(self.V)
+        nn.init.kaiming_uniform_(self.V, a=math.sqrt(5))
         nn.init.zeros_(self.s)
 
         # 대각만 학습 옵션
@@ -271,18 +274,20 @@ class SVDLoRA(nn.Module): # diag_only = True 시 Diagonal matrix 만 학습
         x = x.reshape(-1, self.in_dim)
         z = x @ self.U
         z = z * self.s
+        z = self.dropout(z)  # 중간 활성화에 드롭아웃 적용
         y = z @ self.V.t()
         y = y * self.scale # alpha/max(1,r)
         return y.reshape(orig_shape[:-1] + (self.out_dim,))
 
 def svd_init_svd_lora(module: SVDLoRA, W_in_out: torch.Tensor, scale: float = 1e-3, noise_std: float = 0.0,
-                      base_weight: Optional[torch.nn.Parameter] = None):
+                      base_weight: Optional[torch.nn.Parameter] = None,
+                      subtract_with_alpha: bool = True):
     """
     SVDLoRA를 SVD 기반으로 초기화.
     - W_in_out: [in_dim, out_dim]
     - module.U: U_r, module.s: S_r * scale, module.V: V_r
     - base_weight가 주어지면, 베이스 가중치를 W - W_LoRA로 치환합니다.
-      여기서 W_LoRA = U_r @ diag(S_r*scale) @ V_r^T * module.scale
+      여기서 W_LoRA = U_r @ diag(S_r*scale) @ V_r^T * (module.scale if subtract_with_alpha else 1)
       (주의) b차 noise_std 가우시안 노이즈 추가ase_weight는 nn.Linear.weight([out_dim, in_dim])이므로, 차원에 맞춰 전치하여 빼줍니다.
     - noise_std > 0 면 평균 0, 표준편
     """
@@ -307,29 +312,44 @@ def svd_init_svd_lora(module: SVDLoRA, W_in_out: torch.Tensor, scale: float = 1e
 
         # 베이스 가중치에서 저랭크 부분 제거(W := W - W_LoRA)
         if base_weight is not None:
-            # W_lora(in,out) = U_r @ diag(S_r*scale) @ V_r^T  (LoRA 내부 scale(module.scale)까지 포함)
-            W_lora_in_out = U_r @ torch.diag(module.s) @ module.V.t()  # = U_r @ diag(S_r*scale) @ V_r^T
-            W_lora_in_out = W_lora_in_out * module.scale               # LoRA 모듈의 scale까지 곱함
+            # W_lora(in,out) = U_r @ diag(S_r*scale) @ V_r^T
+            W_lora_in_out = U_r @ torch.diag(module.s) @ module.V.t()
+            # 선택적으로 LoRA 내부 scale(alpha)을 포함해 빼기
+            if subtract_with_alpha:
+                W_lora_in_out = W_lora_in_out * module.scale
             # base_weight는 [out,in] 이므로 전치해서 빼줌
             base_weight.add_(-W_lora_in_out.t())
             
 class MoESVDLoRA(nn.Module): # Mixture of Experts SVD-LoRA
     def __init__(self, in_dim: int, r: int, num_experts: int = 4, top_k: Optional[int] = None,
                  alpha: float = 1.0, dtype=None, device=None, diag_only: bool = False,
-                 expert_alphas: Optional[list] = None):
+                 expert_alphas: Optional[list] = None,
+                 expert_rs: Optional[list] = None, dropout: float = 0.0):
         super().__init__()
         self.in_dim = in_dim
         self.r = r
         self.num_experts = int(num_experts)
         self.top_k = int(top_k) if top_k is not None else None
 
+        # Per-expert ranks (optional); default to shared r
+        if expert_rs is None:
+            ranks = [int(r)] * self.num_experts
+        else:
+            ranks = [int(x) for x in list(expert_rs)[:self.num_experts]]
+            if len(ranks) < self.num_experts:
+                pad_val = ranks[-1] if len(ranks) > 0 else int(r)
+                ranks.extend([pad_val] * (self.num_experts - len(ranks)))
+        ranks = [max(1, int(x)) for x in ranks]
+        self.expert_rs = ranks
+
         # 각 expert는 SVDLoRA(U, s, V)로 구성
         # expert_alphas가 주어지면 expert별 scale(alpha/max(1,r))을 다르게 적용
         self.experts = nn.ModuleList()
         for e in range(self.num_experts):
             alpha_e = float(expert_alphas[e]) if (expert_alphas is not None and e < len(expert_alphas)) else alpha
+            r_e = self.expert_rs[e]
             self.experts.append(
-                SVDLoRA(in_dim, in_dim, r=r, alpha=alpha_e, dtype=dtype, device=device, diag_only=diag_only)
+                SVDLoRA(in_dim, in_dim, r=r_e, alpha=alpha_e, dtype=dtype, device=device, diag_only=diag_only, dropout=dropout)
             )
         # 토큰별 라우팅
         self.router = nn.Linear(in_dim, self.num_experts, bias=True, dtype=dtype, device=device)
@@ -404,26 +424,28 @@ def svd_init_moe_svd_lora(
     """
     with torch.no_grad():
         in_dim, out_dim = W_in_out.shape
-        E, r = moe.num_experts, moe.r # expert 수, 각 expert 랭크
-        r_total = E * r # 전체 필요한 랭크
+        E = moe.num_experts
+        ranks = getattr(moe, "expert_rs", None)
+        if ranks is None:
+            base_r = int(getattr(moe, "r", 0))
+            ranks = [max(1, base_r)] * E
+        else:
+            ranks = [max(1, int(x)) for x in ranks]
+        total_r = sum(ranks)
         r_max = min(in_dim, out_dim)
-        # same_lora=True면 모든 expert가 동일한 r개 성분만 필요
+        # same_lora는 모든 expert의 rank가 동일할 때만 의미 있음
+        if same_lora and len(set(ranks)) > 1:
+            print("[svd_init_moe_svd_lora] same_lora ignored because expert ranks differ.")
+            same_lora = False
         if same_lora:
+            r = ranks[0]
             if r > r_max:
                 raise ValueError(f"r = {r} > min(in_dim,out_dim) = {r_max} (same_lora)")
         else:
-            if r_total > r_max:
-                raise ValueError(f"num_experts * r = {r_total} > min(in_dim,out_dim) = {r_max}")
-        
-        U, S, Vh = torch.linalg.svd(W_in_out, full_matrices=False)
-        U_r = U[:, :r_total]            # [in_dim, r_total]
-        S_r = S[:r_total]               # [r_total]
-        V_r = Vh[:r_total, :].t()      # [out_dim, r_total]
+            if total_r > r_max:
+                raise ValueError(f"sum(ranks) = {total_r} > min(in_dim,out_dim) = {r_max}")
 
-        idx_all = torch.arange(r_total, device=S_r.device)
-        if distribute == "random":
-            perm = torch.randperm(r_total, device=S_r.device)
-            idx_all = idx_all[perm]
+        U, S, Vh = torch.linalg.svd(W_in_out, full_matrices=False)
 
         W_sum = None
         W_sum_scaled = None  # expert 내부 scale까지 반영한 누적치
@@ -460,24 +482,43 @@ def svd_init_moe_svd_lora(
                     expert.V.add_(torch.randn_like(expert.V) * noise_std)
 
                 # 베이스 보정용 누적 (노이즈/지터 반영 후 사용)
-                # range(E) 반복문 안에서 W_sum 누적
-                # if W_sum is None -> W_sum = W_e (첫번째 expert)
-                # else W_sum += W_e (두번째 이후 expert)
                 if base_weight is not None:
                     W_e = U_e @ torch.diag(expert.s) @ expert.V.t()
                     W_sum = W_e if W_sum is None else (W_sum + W_e)
                     W_e_scaled = W_e * moe.experts[e].scale
                     W_sum_scaled = W_e_scaled if W_sum_scaled is None else (W_sum_scaled + W_e_scaled)
         else:
+            # 가변 rank에 대한 인덱스 할당
+            total_r = sum(ranks)
+            idx_pool = torch.arange(total_r, device=S.device, dtype=torch.long)
+            if distribute == "random":
+                perm = torch.randperm(total_r, device=S.device)
+                idx_pool = idx_pool[perm]
+            assignments = [[] for _ in range(E)]
+            if distribute == "block":
+                start = 0
+                for e in range(E):
+                    re = ranks[e]
+                    assignments[e] = idx_pool[start:start + re].tolist()
+                    start += re
+            else:
+                # interleave: round-robin across experts
+                cursor = 0
+                max_r = max(ranks)
+                for j in range(max_r):
+                    for e in range(E):
+                        if j < ranks[e]:
+                            assignments[e].append(int(idx_pool[cursor].item()))
+                            cursor += 1
+
+            U_r = U[:, :total_r]
+            S_r = S[:total_r]
+            V_r = Vh[:total_r, :].t()
             for e in range(E):
-                if distribute == "block": 
-                    s = slice(e * r, (e + 1) * r)
-                    idx_e = idx_all[s]
-                else:
-                    idx_e = idx_all[e::E]  # 길이 r
-                U_e = U_r[:, idx_e]                 # [in_dim, r]
-                S_e = S_r[idx_e]                    # [r]
-                V_e = V_r[:, idx_e]                 # [out_dim, r]  # OK
+                idx_e = torch.tensor(assignments[e], device=S.device, dtype=torch.long)
+                U_e = U_r[:, idx_e]
+                S_e = S_r[idx_e]
+                V_e = V_r[:, idx_e]
 
                 expert = moe.experts[e]
                 expert.U.copy_(U_e)
