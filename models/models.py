@@ -21,6 +21,7 @@ from .modules import (
     LoRA, MoELoRA, svd_init_lora, svd_init_moe_lora,
     SVDLoRA, svd_init_svd_lora,
     MoESVDLoRA, svd_init_moe_svd_lora,  # ← SVD-MoE를 쓸 경우 필요
+    Adapter, AdaptFormer,  # ← Adapter 클래스들 추가
 )
 from .classifiers import *
 
@@ -139,8 +140,8 @@ class PEFT_Attention(nn.Module):
                         base_weight=(W[2*D:3*D, :] if subtract_base else None),
                         subtract_with_alpha=subtract_with_alpha,
                     )
-        else:
-            # 각 q/k/v는 D->D 선형이므로 in_dim=out_dim=embed_dim
+        elif impl == "ab":
+            # 기존 LoRA(A,B) 클래스 사용 with SVD 초기화
             if "q" in targets:
                 lora_dict["q"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device, dropout=dropout)
             if "k" in targets:
@@ -149,14 +150,37 @@ class PEFT_Attention(nn.Module):
                 lora_dict["v"] = LoRA(self.embed_dim, bottle_dim, dtype=self.dtype, device=self.device, dropout=dropout)
 
             if svd_init:
-                W = self.in_proj.weight
+                W = self.in_proj.weight    # [3D, D]
                 D = self.embed_dim
                 if "q" in lora_dict:
-                    svd_init_lora(lora_dict["q"], W[:D, :].t(), scale=svd_scale)
+                    svd_init_lora(
+                        lora_dict["q"],
+                        W[:D, :].t(),
+                        scale=svd_scale,
+                        noise_std=svd_noise_std,
+                        base_weight=(W[:D, :] if subtract_base else None),
+                        subtract_with_alpha=subtract_with_alpha,
+                    )
                 if "k" in lora_dict:
-                    svd_init_lora(lora_dict["k"], W[D:2*D, :].t(), scale=svd_scale)
+                    svd_init_lora(
+                        lora_dict["k"],
+                        W[D:2*D, :].t(),
+                        scale=svd_scale,
+                        noise_std=svd_noise_std,
+                        base_weight=(W[D:2*D, :] if subtract_base else None),
+                        subtract_with_alpha=subtract_with_alpha,
+                    )
                 if "v" in lora_dict:
-                    svd_init_lora(lora_dict["v"], W[2*D:3*D, :].t(), scale=svd_scale)
+                    svd_init_lora(
+                        lora_dict["v"],
+                        W[2*D:3*D, :].t(),
+                        scale=svd_scale,
+                        noise_std=svd_noise_std,
+                        base_weight=(W[2*D:3*D, :] if subtract_base else None),
+                        subtract_with_alpha=subtract_with_alpha,
+                    )
+        else:
+            raise ValueError(f"Unknown lora_impl: {impl}. Supported: 'svd', 'ab'")
 
         self.tuner.add_module("lora", lora_dict)
 

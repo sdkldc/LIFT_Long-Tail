@@ -5,6 +5,7 @@ import random
 import argparse
 import numpy as np
 import torch
+import wandb
 from utils.config import _C as cfg_default
 
 from utils.logger import setup_logger
@@ -100,6 +101,35 @@ def main(args):
     print("** Config **")
     print(cfg) # 설정 출력
     print("************")
+
+    # Initialize wandb
+    wandb_project = getattr(cfg, "wandb_project", "LIFT-LongTail")
+    # Prefer explicit wandb_name if provided; fallback to exp_name; else output_dir leaf
+    _wn = getattr(cfg, "wandb_name", None)
+    wandb_name = None
+    try:
+        if isinstance(_wn, str) and len(_wn.strip()) > 0:
+            wandb_name = _wn.strip()
+    except Exception:
+        pass
+    if not wandb_name:
+        _en = getattr(cfg, "exp_name", None)
+        if isinstance(_en, str) and len(str(_en).strip()) > 0:
+            wandb_name = str(_en).strip()
+        else:
+            wandb_name = os.path.basename(cfg.output_dir)
+    wandb_enabled = getattr(cfg, "wandb_enabled", True)
+    
+    if wandb_enabled:
+        wandb.init(
+            project=wandb_project,
+            name=wandb_name,
+            config=dict(cfg),
+            dir=cfg.output_dir
+        )
+        print(f"[info] Wandb initialized - Project: {wandb_project}, Name: {wandb_name}")
+    else:
+        print("[info] Wandb disabled")
 
     # seed
     if cfg.seed is not None:

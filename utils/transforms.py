@@ -28,7 +28,9 @@ class MinimalistRandomResizedCrop(transforms.RandomResizedCrop):
         self.iter += 1
 
     def get_min_scale(self) -> float:
-        t = self.iter / (self.num_epochs - 1)
+        denom = max(1, self.num_epochs - 1)
+        t = self.iter / denom
+        t = max(0.0, min(1.0, t))
         assert 0 <= t <= 1
 
         if self.sched_func == "min":

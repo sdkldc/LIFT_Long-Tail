@@ -62,6 +62,6 @@ def setup_logger(output=None):
     if output.endswith(".txt") or output.endswith(".log"):
         fpath = output
     else:
-        fpath = osp.join(output, "log-{}.txt".format(time.strftime("%Y-%m-%d-%H-%M-%S")))
+        fpath = osp.join(output, "log-{}.txt".format(time.strftime("%m-%d-%H-%M-%S")))
 
     sys.stdout = Logger(fpath)

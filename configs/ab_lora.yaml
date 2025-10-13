@@ -1,0 +1,100 @@
+# Long-Tail ImageNet 실험 설정
+# 리눅스 : python main.py --config configs/lora.yaml 
+# LR : 5e-3, CL_LR : 1e-4, Weight Decay : 5e-3, Drop Out : 0.4, LoRA Rank : 8
+
+
+exp_name: "ab"
+output_dir: ImageNet/ab/
+seed: 42
+
+device: cuda
+gpu: 3
+prec_train: amp
+
+num_epochs: 15
+batch_size: 16
+lr: 5.0e-3
+grad_clip: 1.0
+save_every: 40
+
+backbone: "CLIP-ViT-B/16"
+resolution: 224
+
+# Long-Tail ImageNet 데이터셋 설정
+dataset: "ImageNet_LT"  # ← ImageNet_LT로 변경
+root: "/data/ImageNet"   # ← 원본 ImageNet 경로
+
+# ImageFolder 방식은 주석 처리
+# data:
+#   train: "/data/ImageNet/train"
+#   val: "/data/ImageNet/val"
+
+model:
+  clip_model: "ViT-B/16"
+  freeze_backbone: true
+  freeze_text: true
+
+
+v:
+  lora: true
+  lora_layers: "all"
+  lora_targets: ["q","v"]
+  lora_impl: "ab"
+  lora_dim : 8       # LoRA 차원
+  lora_dropout: 0.4  # LoRA 드롭아웃 비율 (0.0 = 드롭아웃 없음)
+
+  # MoE 설정, MoE 사용 안할 시 비활성화
+  lora_moe: false
+#  lora_moe_experts: 1
+#  lora_moe_topk: 1
+#  lora_moe_ranks: [12]
+  
+  lora_svd_init: true # ab_LoRA 기반이여도 svd_init 사용
+  lora_svd_scale: 0.1
+  lora_svd_noise_std: 0.0
+  lora_svd_diag_jitter: 0.0
+  lora_svd_diag_only: false
+  lora_svd_distribute: "interleave"
+  
+  same_pick_stride: 1
+  same_pick_offset: 0
+  same_pick_wrap: true
+  subtract_strategy: "mean"
+  same_lora: false
+
+  lora_svd_subtract_base: false  # PISSA 논문 설정
+wd_lora: 5.0e-3
+
+
+l:
+  lora: false
+
+# 그룹배치 모드 설정
+group_batch:
+  enable: "false" # true: 모든 그룹 개별 배치, "tail_alone": tail만 개별/head+mid 혼합, false: 완전 혼합
+  balance_start_epoch: 100
+
+
+# Long-Tail 그룹 자동 생성
+auto_groups:
+  enable: True
+  tail_upper: 20    # 20개 이하 → tail
+  mid_upper: 100    # 100개 이하 → mid, 나머지 → head
+
+# 그룹별 LoRA 학습 파트 (AB-LoRA용)
+# AB-LoRA 파라미터: "down","up","classifier"
+# SVD-LoRA 파라미터: "U","V","s","classifier"
+group_train_parts:
+  head: ["down", "up", "classifier"]  # 헤드는 LoRA down/up 모든 파라미터 학습
+  tail: ["down", "up", "classifier"]  # 테일도 LoRA down/up 모든 파라미터 학습
+
+
+classifier: "cosine" # linear or cosine
+classifier_init: semantic
+classifier_train: true          # ← 분류기 학습 켜기
+classifier_lr: 1.0e-4           # ← 분류기 전용 lr 
+classifier_scale: 25            # ← cosine 분류기 스케일, 논문 설정 값
+classifier_freeze_after: -1     # ← 분류기 동결 없음
+
+
+print_freq : 300  # 출력 빈도 (배치 단위)

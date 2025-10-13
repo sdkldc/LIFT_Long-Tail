@@ -1,0 +1,19 @@
+torchvision
+timm
+
+# Config and YAML parsing
+yacs
+pyyaml
+
+# Vision I/O
+pillow
+
+# Utils / logging
+tqdm
+tensorboard
+
+# Algorithms used in trainer
+scikit-learn
+
+# CLIP (text/image encoders)
+openai-clip

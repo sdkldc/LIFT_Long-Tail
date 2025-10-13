@@ -37,7 +37,7 @@ class LoRA(nn.Module):
 
     def forward(self, x):
         x = x @ self.down
-        x = self.dropout(x)  # 중간 활성화에 드롭아웃 적용
+        x = self.dropout(x)  # 중간 활성화에 드롭아웃 적용, 일반적인 방법은 아니다?
         x = x @ self.up
         x = x * self.scale
         return x
@@ -118,7 +118,7 @@ class MoELoRA(nn.Module):
         self.r = r            # LoRA RANK
         self.num_experts = num_experts  # LoRA expert 개수
         self.top_k = top_k              # 라우팅 상위 k
-        self.scale = alpha # / max(1, r)  # LoRA 기본 스케일, PISSA 기반이므로 사용하지 않는다
+        self.scale = alpha  / max(1, r)  # LoRA 기본 스케일, PISSA 기반이므로 사용하지 않는다
 
         # experts: LoRA(A,B) 쌍을 expert 수만큼
         self.A = nn.ModuleList([nn.Linear(in_dim, r, bias=False, dtype=dtype, device=device) for _ in range(num_experts)])
@@ -164,13 +164,17 @@ class MoELoRA(nn.Module):
             y_sum = y_sum + y_e * gate[:, e:e+1]
         return y_sum.view(orig_shape)
 
-def svd_init_lora(lora: nn.Module, W_in_out: torch.Tensor, scale: float = 1e-3, noise_std: float = 0.0):
+def svd_init_lora(lora: nn.Module, W_in_out: torch.Tensor, scale: float = 1e-3, noise_std: float = 0.0,
+                  base_weight: Optional[torch.nn.Parameter] = None,
+                  subtract_with_alpha: bool = True):
     """
     LoRA를 SVD 기반으로 초기화.
     - lora.down: [in_dim, r], lora.up: [r, out_dim]
     - W_in_out: 목표 가중치 (형상 [in_dim, out_dim])  -> 예: Linear.weight.T
     - scale: 초기 교란을 줄이기 위한 전체 스케일
     - noise_std: 초기화 후 추가할 가우시안 노이즈(std). 0이면 미적용.
+    - base_weight: 베이스 가중치에서 LoRA 성분을 빼는 PISSA 스타일 초기화
+    - subtract_with_alpha: base_weight 빼기 시 lora.scale 포함 여부
     """
     with torch.no_grad():
         in_dim, out_dim = W_in_out.shape
@@ -190,6 +194,16 @@ def svd_init_lora(lora: nn.Module, W_in_out: torch.Tensor, scale: float = 1e-3, 
         if noise_std and noise_std > 0:
             lora.down.add_(torch.randn_like(lora.down) * noise_std)
             lora.up.add_(torch.randn_like(lora.up) * noise_std)
+
+        # 베이스 가중치에서 저랭크 부분 제거 (PISSA 스타일)
+        if base_weight is not None:
+            # W_lora(in,out) = down @ up = lora.down @ lora.up
+            W_lora_in_out = lora.down @ lora.up
+            # 선택적으로 LoRA 내부 scale을 포함해 빼기
+            if subtract_with_alpha:
+                W_lora_in_out = W_lora_in_out * lora.scale
+            # base_weight는 [out,in] 이므로 전치해서 빼줌
+            base_weight.add_(-W_lora_in_out.t())
 
 def svd_init_moe_lora(moe: nn.Module, W_in_out: torch.Tensor, scale: float = 1e-3, noise_std: float = 0.01, distribute: str = "interleave"):
     """
@@ -248,7 +262,7 @@ class SVDLoRA(nn.Module): # diag_only = True 시 Diagonal matrix 만 학습
         self.in_dim = in_dim
         self.out_dim = out_dim
         self.r = r
-        self.scale = alpha # / max(1, r) PISSA 기반이므로 사용하지 않는다 
+        self.scale = alpha / max(1, r)  # PISSA 기반
 
         # U: [in_dim, r], s: [r], V: [out_dim, r]
         self.U = nn.Parameter(torch.empty(in_dim, r, dtype=dtype, device=device))
@@ -276,8 +290,25 @@ class SVDLoRA(nn.Module): # diag_only = True 시 Diagonal matrix 만 학습
         z = z * self.s
         z = self.dropout(z)  # 중간 활성화에 드롭아웃 적용
         y = z @ self.V.t()
-        y = y * self.scale # alpha/max(1,r)
+        y = y * self.scale 
         return y.reshape(orig_shape[:-1] + (self.out_dim,))
+    
+    def compute_orthogonal_loss(self):
+        """
+        Compute orthogonality auxiliary loss: ||U^T U - I||_F^2 + ||V V^T - I||_F^2
+        Returns the auxiliary loss value.
+        """
+        # U^T U - I term: [r, r]
+        UTU = self.U.t() @ self.U  # [r, r]
+        I_r = torch.eye(self.r, device=self.U.device, dtype=self.U.dtype)
+        UTU_loss = torch.norm(UTU - I_r, p='fro') ** 2
+        
+        # V V^T - I term: [out_dim, out_dim]
+        VVT = self.V @ self.V.t()  # [out_dim, out_dim]
+        I_out = torch.eye(self.out_dim, device=self.V.device, dtype=self.V.dtype)
+        VVT_loss = torch.norm(VVT - I_out, p='fro') ** 2
+        
+        return UTU_loss + VVT_loss
 
 def svd_init_svd_lora(module: SVDLoRA, W_in_out: torch.Tensor, scale: float = 1e-3, noise_std: float = 0.0,
                       base_weight: Optional[torch.nn.Parameter] = None,
@@ -390,6 +421,17 @@ class MoESVDLoRA(nn.Module): # Mixture of Experts SVD-LoRA
             # 해당 expert가 top-k가 아닐 경우 0을 곱해 업데이트 하지 않음
             y = y + y_e * gate[:, e:e+1] 
         return y.view(orig_shape)
+    
+    def compute_orthogonal_loss(self):
+        """
+        Compute orthogonality auxiliary loss for all experts: 
+        Sum over experts: ||U_e^T U_e - I||_F^2 + ||V_e V_e^T - I||_F^2
+        Returns the total auxiliary loss value.
+        """
+        total_loss = 0.0
+        for expert in self.experts:
+            total_loss += expert.compute_orthogonal_loss()
+        return total_loss
     
 # MoE SVD-LoRA 초기화 함수
 def svd_init_moe_svd_lora(
@@ -549,7 +591,7 @@ def svd_init_moe_svd_lora(
             base_weight.add_(-W_lora_in_out.t())
 
 
-        # 공부 필요
+        # 공부 필요 (+group_softmax 등)
         # ------------------------------
         # 라우터 초기화: 전문가 하위공간을 반영한 프로토타입으로 설정
         # - cosine RouterHead: weight <- prototypes (정규화됨)

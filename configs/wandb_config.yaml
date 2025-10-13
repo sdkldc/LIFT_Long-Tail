@@ -1,0 +1,35 @@
+# Wandb (Weights & Biases) 설정 예시
+
+# 기본 wandb 설정
+wandb_enabled: true                # wandb 로깅 활성화/비활성화
+wandb_project: "LIFT-LongTail"    # wandb 프로젝트 이름
+# (선택) wandb run 이름 명시적으로 지정. 지정 시 exp_name보다 우선함
+wandb_name: null                   # 예) "my-custom-run-name"
+
+# 가중치/그래디언트 로깅 설정
+wandb_watch_freq: 5               # wandb.watch로 자동 로깅하는 주기 (에폭)
+wandb_log_weights_freq: 5         # 상세 가중치 통계 로깅 주기 (에폭)
+
+# 실험 이름 (wandb_name 미지정 시 wandb run name으로 사용됨)
+exp_name: "alpha_10_scale_0.3_experiment"
+
+# 사용 예시:
+# 기본 사용 (5에폭마다 가중치/그래디언트 로깅):
+# python main.py --config configs/lora.yaml
+
+# 매 에폭마다 가중치/그래디언트 로깅:
+# python main.py --config configs/lora.yaml wandb_watch_freq 1 wandb_log_weights_freq 1
+
+# 10에폭마다 가중치/그래디언트 로깅:
+# python main.py --config configs/lora.yaml wandb_watch_freq 10 wandb_log_weights_freq 10
+
+# Wandb 비활성화:
+# python main.py --config configs/lora.yaml wandb_enabled False
+
+# wandb_name 사용 예:
+# python main.py --config configs/lora.yaml wandb_name "my-run-01"
+# (wandb_name이 지정되면 exp_name 대신 wandb run 이름으로 사용)
+
+# 주의사항:
+# - wandb_watch_freq: wandb.watch()의 log_freq 설정에 사용 (자동 그래디언트/가중치 로깅)
+# - wandb_log_weights_freq: 커스텀 가중치 통계 로깅 주기 (norm, mean, std 등)

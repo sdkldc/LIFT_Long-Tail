@@ -21,6 +21,13 @@ class Evaluator:
         self._y_true.extend(label.tolist())
 
     def evaluate(self, many_classes=None, med_classes=None, few_classes=None):
+        """Compute and print evaluation metrics. Returns a metrics dict.
+
+        Returns a dict with keys:
+          - acc: overall accuracy (float)
+          - mean_acc: mean per-class accuracy (float)
+          - many_acc/med_acc/few_acc (float) when the corresponding class buckets are provided
+        """
         correct = torch.tensor(self._y_pred).eq(torch.tensor(self._y_true))
         acc = correct.float().mean().mul_(100.0)
         print(f"* Overall accuracy: {acc:.2f}%")
@@ -40,8 +47,20 @@ class Evaluator:
         mean_acc = torch.mean(cls_accs)
         print(f"* Mean class accuracy: {mean_acc:.2f}%")
 
+        metrics = {
+            "acc": float(acc.item()) if hasattr(acc, "item") else float(acc),
+            "mean_acc": float(mean_acc.item()) if hasattr(mean_acc, "item") else float(mean_acc),
+        }
+
         if (many_classes is not None) and (med_classes is not None) and (few_classes is not None):
             many_acc = torch.mean(cls_accs[many_classes])
             med_acc = torch.mean(cls_accs[med_classes])
             few_acc = torch.mean(cls_accs[few_classes])
             print(f"* Many: {many_acc:.2f}%  Med: {med_acc:.2f}%  Few: {few_acc:.2f}%")
+            metrics.update({
+                "many_acc": float(many_acc.item()) if hasattr(many_acc, "item") else float(many_acc),
+                "med_acc": float(med_acc.item()) if hasattr(med_acc, "item") else float(med_acc),
+                "few_acc": float(few_acc.item()) if hasattr(few_acc, "item") else float(few_acc),
+            })
+
+        return metrics

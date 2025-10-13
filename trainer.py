@@ -15,12 +15,13 @@ import warnings
 import torch
 import torch.nn.functional as F  # 추가
 from torch.cuda.amp import GradScaler  # GradScaler import 추가
-from torch.utils.tensorboard import SummaryWriter
+# from torch.utils.tensorboard import SummaryWriter
 from torch.utils.data import DataLoader
 from torchvision import transforms
 from torchvision.datasets import ImageFolder  # ImageFolder import 추가
 from torchvision.transforms import InterpolationMode  # InterpolationMode import 추가
 from collections import defaultdict
+import wandb
 
 from clip import clip
 from timm.models.vision_transformer import (
@@ -701,6 +702,8 @@ class Trainer:
                 if diag_jitter_std is None:
                     diag_jitter_std = getattr(self.cfg, "diag_jitter_std", 1e-4)
                 svd_distribute = getattr(_cfg, "lora_svd_distribute", "interleave")  # ← 추가
+                # LoRA alpha 설정 추가
+                lora_alpha = getattr(_cfg, "lora_alpha", 1.0)
 
                 if use_moe:
                     num_experts = getattr(_cfg, "lora_moe_experts", 4)
@@ -768,7 +771,7 @@ class Trainer:
                     )
                 else:
                     print(f"Add LoRA impl={impl} (svd_init={svd_init}, svd_scale={svd_scale}, "
-                          f"diag_only={svd_diag_only}, targets={targets}, dropout={lora_dropout}) with bottle_dim {bottle_dim} to layers {layers}")
+                          f"diag_only={svd_diag_only}, targets={targets}, dropout={lora_dropout}, alpha={lora_alpha}) with bottle_dim {bottle_dim} to layers {layers}")
                     # Optional: subtract low-rank init from base for SVD-LoRA (single) controlled by config
                     subtract_base = bool(getattr(_cfg, "lora_svd_subtract_base", False))
                     subtract_with_alpha = bool(getattr(_cfg, "lora_svd_subtract_with_alpha", False))
@@ -781,6 +784,7 @@ class Trainer:
                         svd_diag_only=svd_diag_only,
                         targets=targets,
                         dropout=lora_dropout,
+                        alpha=lora_alpha,
                         subtract_base=subtract_base,
                         subtract_with_alpha=subtract_with_alpha,
                     )
@@ -1015,10 +1019,23 @@ class Trainer:
         cfg = self.cfg
 
         # Initialize tensorboard summary writer
-        writer_dir = os.path.join(cfg.output_dir, "tensorboard")
-        os.makedirs(writer_dir, exist_ok=True)
-        print(f"Initialize tensorboard (log_dir={writer_dir})")
-        tb_writer = SummaryWriter(log_dir=writer_dir)
+        # writer_dir = os.path.join(cfg.output_dir, "tensorboard")
+        # os.makedirs(writer_dir, exist_ok=True)
+        # print(f"Initialize tensorboard (log_dir={writer_dir})")
+        # tb_writer = SummaryWriter(log_dir=writer_dir)
+        
+        # Initialize wandb model watching for weights/gradients logging
+        wandb_enabled = getattr(cfg, "wandb_enabled", True)
+        wandb_watch_freq = getattr(cfg, "wandb_watch_freq", 5)  # Every N epochs
+        if wandb_enabled and wandb.run is not None:
+            # Watch the tuner parameters (LoRA weights) for gradient/weight logging
+            wandb.watch(self.tuner, log="all", log_freq=wandb_watch_freq * len(self.train_loader))
+            print(f"[info] Wandb watching model - logging weights/gradients every {wandb_watch_freq} epochs")
+            
+            # Count and log trainable parameters to wandb config
+            n_params = sum(p.numel() for p in self.model.parameters() if p.requires_grad)
+            print(f"Model trainable parameters: {n_params:,}")
+            wandb.config.update({"trainable_params": n_params}, allow_val_change=True)
         
         # Initialize average meters
         batch_time = AverageMeter()          # 한 배치당 평균 시간
@@ -1057,6 +1074,9 @@ class Trainer:
             "med": [],   # mid
             "few": [],   # tail
         }
+        # Expose for later use (e.g., in test()) so the final saved
+        # figure can reuse the epoch-wise curve style.
+        self.val_hist = val_hist
 
         num_epochs = cfg.num_epochs
         for epoch_idx in range(num_epochs):
@@ -1160,6 +1180,11 @@ class Trainer:
                         if aux_w > 0:
                             aux_loss = self._compute_router_aux_loss(label)
                             loss = loss + aux_w * aux_loss
+                        # Add orthogonal auxiliary loss
+                        ortho_gamma = float(getattr(cfg.v, "lora_orthogonal_gamma", 0.0) or 0.0)
+                        if ortho_gamma > 0:
+                            ortho_loss = self._compute_orthogonal_aux_loss()
+                            loss = loss + ortho_gamma * ortho_loss
                     self.scaler.scale(loss / cfg.accum_step).backward()
                     # 배치별 즉시 마스킹: 현재 배치 기준 비허용 파트 grad=0
                     self._mask_grads_for_group(cur_allowed)
@@ -1171,6 +1196,11 @@ class Trainer:
                     if aux_w > 0:
                         aux_loss = self._compute_router_aux_loss(label)
                         loss = loss + aux_w * aux_loss
+                    # Add orthogonal auxiliary loss
+                    ortho_gamma = float(getattr(cfg.v, "lora_orthogonal_gamma", 0.0) or 0.0)
+                    if ortho_gamma > 0:
+                        ortho_loss = self._compute_orthogonal_aux_loss()
+                        loss = loss + ortho_gamma * ortho_loss
                     (loss / cfg.accum_step).backward()
                     self._mask_grads_for_group(cur_allowed)
 
@@ -1278,27 +1308,60 @@ class Trainer:
                         print("")
 
                 iter_idx = epoch_idx * num_batches + batch_idx
-                tb_writer.add_scalar("train/lr", current_lr, iter_idx)
-                tb_writer.add_scalar("train/loss.val", loss_meter.val, iter_idx)
-                tb_writer.add_scalar("train/loss.avg", loss_meter.avg, iter_idx)
-                tb_writer.add_scalar("train/acc.val", acc_meter.val, iter_idx)
-                tb_writer.add_scalar("train/acc.avg", acc_meter.avg, iter_idx)
-                tb_writer.add_scalar("train/mean_acc", mean_acc, iter_idx)
-                tb_writer.add_scalar("train/many_acc", many_acc, iter_idx)
-                tb_writer.add_scalar("train/med_acc", med_acc, iter_idx)
-                tb_writer.add_scalar("train/few_acc", few_acc, iter_idx)
+                # tb_writer.add_scalar("train/lr", current_lr, iter_idx)
+                # tb_writer.add_scalar("train/loss.val", loss_meter.val, iter_idx)
+                # tb_writer.add_scalar("train/loss.avg", loss_meter.avg, iter_idx)
+                # tb_writer.add_scalar("train/acc.val", acc_meter.val, iter_idx)
+                # tb_writer.add_scalar("train/acc.avg", acc_meter.avg, iter_idx)
+                # tb_writer.add_scalar("train/mean_acc", mean_acc, iter_idx)
+                # tb_writer.add_scalar("train/many_acc", many_acc, iter_idx)
+                # tb_writer.add_scalar("train/med_acc", med_acc, iter_idx)
+                # tb_writer.add_scalar("train/few_acc", few_acc, iter_idx)
 
                 # TensorBoard: MoE activation ratios if available
                 moe_stats = self._collect_moe_activation_stats()
-                if moe_stats is not None:
-                    if "tail_mass" in moe_stats:
-                        tb_writer.add_scalar("train/moe_tail_mass", moe_stats["tail_mass"], iter_idx)
-                    if "head_mass" in moe_stats:
-                        tb_writer.add_scalar("train/moe_head_mass", moe_stats["head_mass"], iter_idx)
-                    if "tail_sel" in moe_stats:
-                        tb_writer.add_scalar("train/moe_tail_sel", moe_stats["tail_sel"], iter_idx)
-                    if "head_sel" in moe_stats:
-                        tb_writer.add_scalar("train/moe_head_sel", moe_stats["head_sel"], iter_idx)
+                # if moe_stats is not None:
+                #     if "tail_mass" in moe_stats:
+                #         tb_writer.add_scalar("train/moe_tail_mass", moe_stats["tail_mass"], iter_idx)
+                #     if "head_mass" in moe_stats:
+                #         tb_writer.add_scalar("train/moe_head_mass", moe_stats["head_mass"], iter_idx)
+                #     if "tail_sel" in moe_stats:
+                #         tb_writer.add_scalar("train/moe_tail_sel", moe_stats["tail_sel"], iter_idx)
+                #     if "head_sel" in moe_stats:
+                #         tb_writer.add_scalar("train/moe_head_sel", moe_stats["head_sel"], iter_idx)
+
+                # Wandb: Log training metrics with safe conversion
+                if wandb_enabled and wandb.run is not None:
+                    # Safe conversion to avoid half precision issues
+                    def safe_item(tensor_or_val):
+                        try:
+                            if hasattr(tensor_or_val, 'item'):
+                                val = float(tensor_or_val.item())
+                            else:
+                                val = float(tensor_or_val)
+                            return val if torch.isfinite(torch.tensor(val)) else 0.0
+                        except:
+                            return 0.0
+                    
+                    wandb_log_dict = {
+                        "train/lr": safe_item(current_lr),
+                        "train/loss": safe_item(loss_meter.val),
+                        "train/loss_avg": safe_item(loss_meter.avg),
+                        "train/acc": safe_item(acc_meter.val),
+                        "train/acc_avg": safe_item(acc_meter.avg),
+                        "train/mean_acc": safe_item(mean_acc),
+                        "train/many_acc": safe_item(many_acc),
+                        "train/med_acc": safe_item(med_acc),
+                        "train/few_acc": safe_item(few_acc),
+                        "step": iter_idx
+                    }
+                    
+                    # Add MoE stats to wandb if available
+                    if moe_stats is not None:
+                        for key, value in moe_stats.items():
+                            wandb_log_dict[f"train/moe_{key}"] = value
+                    
+                    wandb.log(wandb_log_dict)
 
                 end = time.time()
             
@@ -1317,18 +1380,72 @@ class Trainer:
                 fname = f"checkpoint_epoch{epoch_idx + 1:03d}.pth.tar"
                 self.save_model(self.cfg.output_dir, filename=fname)
 
-            # Run validation at epoch end (on val split) and log to TB
-            try:
-                vm = self._validate_epoch(epoch_idx, tb_writer)
-                if isinstance(vm, dict):
-                    # accumulate for figure
-                    val_hist["acc"].append(vm.get("acc", 0.0))
-                    val_hist["mean"].append(vm.get("mean_acc", 0.0))
-                    val_hist["many"].append(vm.get("many_acc", 0.0))
-                    val_hist["med"].append(vm.get("med_acc", 0.0))
-                    val_hist["few"].append(vm.get("few_acc", 0.0))
-            except Exception as e:
-                warnings.warn(f"[val] epoch-end validation failed: {e}")
+            # Log weights/gradients to wandb (optional, every N epochs)
+            if wandb_enabled and wandb.run is not None:
+                wandb_log_weights_freq = getattr(cfg, "wandb_log_weights_freq", 5)  # Every N epochs
+                if (epoch_idx + 1) % wandb_log_weights_freq == 0:
+                    self._log_weights_to_wandb(epoch_idx)
+
+            # Run validation at epoch end (on val split) based on frequency settings
+            val_freq = getattr(cfg, "val_freq", 1)  # Default: every epoch
+            val_start_epoch = getattr(cfg, "val_start_epoch", 1)  # Default: start from epoch 1
+            current_epoch = epoch_idx + 1
+            
+            should_validate = (
+                current_epoch >= val_start_epoch and 
+                (current_epoch - val_start_epoch) % val_freq == 0
+            ) or (current_epoch == cfg.num_epochs)  # Always validate on last epoch
+            
+            if should_validate:
+                try:
+                    vm = self._validate_epoch(epoch_idx, None)  # tb_writer is disabled
+                    if isinstance(vm, dict):
+                        # accumulate for figure
+                        val_hist["acc"].append(vm.get("acc", 0.0))
+                        val_hist["mean"].append(vm.get("mean_acc", 0.0))
+                        val_hist["many"].append(vm.get("many_acc", 0.0))
+                        val_hist["med"].append(vm.get("med_acc", 0.0))
+                        val_hist["few"].append(vm.get("few_acc", 0.0))
+                        
+                        # Log validation metrics to wandb with enhanced tracking
+                        if wandb_enabled and wandb.run is not None:
+                            # Basic validation metrics
+                            wandb_val_dict = {
+                                "val/acc": vm.get("acc", 0.0),
+                                "val/mean_acc": vm.get("mean_acc", 0.0),
+                                "val/many_acc": vm.get("many_acc", 0.0),
+                                "val/med_acc": vm.get("med_acc", 0.0),
+                                "val/few_acc": vm.get("few_acc", 0.0),
+                                "epoch": epoch_idx + 1
+                            }
+                            
+                            # Add performance gaps for long-tail analysis
+                            head_tail_gap = vm.get("many_acc", 0.0) - vm.get("few_acc", 0.0)
+                            overall_mean_gap = vm.get("acc", 0.0) - vm.get("mean_acc", 0.0)
+                            wandb_val_dict.update({
+                                "val/head_tail_gap": head_tail_gap,
+                                "val/overall_mean_gap": overall_mean_gap,
+                                "val/best_acc_so_far": max(val_hist["acc"]),
+                                "val/best_mean_so_far": max(val_hist["mean"]),
+                                "val/best_tail_so_far": max(val_hist["few"])
+                            })
+                            
+                            # Track validation trends (if we have at least 2 epochs)
+                            if len(val_hist["acc"]) >= 2:
+                                acc_trend = val_hist["acc"][-1] - val_hist["acc"][-2]
+                                mean_trend = val_hist["mean"][-1] - val_hist["mean"][-2]
+                                tail_trend = val_hist["few"][-1] - val_hist["few"][-2]
+                                wandb_val_dict.update({
+                                    "val/acc_trend": acc_trend,
+                                    "val/mean_trend": mean_trend,
+                                    "val/tail_trend": tail_trend
+                                })
+                            
+                            wandb.log(wandb_val_dict)
+                except Exception as e:
+                    warnings.warn(f"[val] epoch-end validation failed: {e}")
+            else:
+                print(f"[val] Skipping validation at epoch {current_epoch} (freq={val_freq}, start={val_start_epoch})")
         
         print("Finish training")
         # show elapsed time
@@ -1345,8 +1462,8 @@ class Trainer:
         except Exception as e:
             warnings.warn(f"[val-plot] failed to save validation accuracy figure: {e}")
 
-        # close writer
-        tb_writer.close()
+        # close writer (only if tb_writer was initialized)
+        # tb_writer.close()
 
     def test(self):
         cfg = self.cfg
@@ -1403,7 +1520,55 @@ class Trainer:
             except Exception:
                 pass
 
-        evaluator.evaluate(self.many_classes, self.med_classes, self.few_classes)
+        # Evaluate and optionally log to wandb
+        vm = evaluator.evaluate(self.many_classes, self.med_classes, self.few_classes)
+        try:
+            wandb_enabled = getattr(self.cfg, "wandb_enabled", True)
+        except Exception:
+            wandb_enabled = True
+        if wandb_enabled and wandb.run is not None and isinstance(vm, dict):
+            # Prefix with test/ for clarity
+            log_dict = {
+                "test/acc": vm.get("acc", 0.0),
+                "test/mean_acc": vm.get("mean_acc", 0.0),
+            }
+            if "many_acc" in vm:
+                log_dict.update({
+                    "test/many_acc": vm.get("many_acc", 0.0),
+                    "test/med_acc": vm.get("med_acc", 0.0),
+                    "test/few_acc": vm.get("few_acc", 0.0),
+                })
+            try:
+                wandb.log(log_dict)
+            except Exception:
+                pass
+        # Save final chart: prefer the epoch-wise validation curve.
+        try:
+            saved_any = False
+            if hasattr(self, "val_hist"):
+                vh = getattr(self, "val_hist", {}) or {}
+                if isinstance(vh, dict) and len(vh.get("few", [])) > 0:
+                    self._save_val_curve(vh, cfg.output_dir)
+                    saved_any = True
+                    # Also save to model_dir when running test_only for convenience
+                    try:
+                        if bool(getattr(self.cfg, "test_only", False)) and isinstance(getattr(self.cfg, "model_dir", None), str):
+                            self._save_val_curve(vh, self.cfg.model_dir)
+                    except Exception:
+                        pass
+            # Optionally save the separate test summary if explicitly requested
+            if bool(getattr(self.cfg, "save_test_bar_plot", False)) and isinstance(vm, dict):
+                self._save_test_group_accuracy(vm, cfg.output_dir)
+                try:
+                    if bool(getattr(self.cfg, "test_only", False)) and isinstance(getattr(self.cfg, "model_dir", None), str):
+                        self._save_test_group_accuracy(vm, self.cfg.model_dir)
+                except Exception:
+                    pass
+            # If we couldn't save any curve (e.g., no val history), still save a summary
+            if not saved_any and isinstance(vm, dict):
+                self._save_test_group_accuracy(vm, cfg.output_dir)
+        except Exception as e:
+            warnings.warn(f"[test-plot] failed to save final accuracy figure: {e}")
 
         # Report router assignment accuracy at the end of testing
         try:
@@ -1433,6 +1598,25 @@ class Trainer:
             print(f"  - Head → front experts: {head_acc:.2f}%  (avg sel ratio: {head_sel:.3f})")
             print(f"  - Front (Head+Mid) acc: {front_acc:.2f}%  (avg sel ratio: {front_sel:.3f})")
             print(f"  - Overall router acc:   {overall_acc:.2f}%")
+
+            # Also log router summary to wandb
+            try:
+                if wandb_enabled and wandb.run is not None:
+                    wandb.log({
+                        "router/tail_k": tail_k,
+                        "router/tail_acc": tail_acc,
+                        "router/mid_acc": mid_acc,
+                        "router/head_acc": head_acc,
+                        "router/front_acc": front_acc,
+                        "router/overall_acc": overall_acc,
+                        "router/tail_sel": tail_sel,
+                        "router/mid_sel": mid_sel,
+                        "router/head_sel": head_sel,
+                        "router/front_sel": front_sel,
+                    })
+            except Exception:
+                pass
+            # (Removed) Router PNG summary saving per user request
         except Exception:
             pass
 
@@ -1449,7 +1633,7 @@ class Trainer:
         except Exception:
             pass
 
-    def _validate_epoch(self, epoch_idx: int, tb_writer: SummaryWriter):
+    def _validate_epoch(self, epoch_idx: int, tb_writer): # : SummaryWriter
         """Evaluate on validation (self.test_loader) and log to TensorBoard.
         Returns a dict with keys: acc, mean_acc, many_acc, med_acc, few_acc.
         """
@@ -1523,14 +1707,14 @@ class Trainer:
         print(f"[val] epoch {epoch_idx + 1}: acc {overall:.2f} mean {mean_acc:.2f} many {many_acc:.2f} med {med_acc:.2f} few {few_acc:.2f}")
 
         step = epoch_idx + 1
-        try:
-            tb_writer.add_scalar("val/acc", overall, step)
-            tb_writer.add_scalar("val/mean_acc", mean_acc, step)
-            tb_writer.add_scalar("val/many_acc", many_acc, step)
-            tb_writer.add_scalar("val/med_acc", med_acc, step)
-            tb_writer.add_scalar("val/few_acc", few_acc, step)
-        except Exception:
-            pass
+        # try:
+        #     tb_writer.add_scalar("val/acc", overall, step)
+        #     tb_writer.add_scalar("val/mean_acc", mean_acc, step)
+        #     tb_writer.add_scalar("val/many_acc", many_acc, step)
+        #     tb_writer.add_scalar("val/med_acc", med_acc, step)
+        #     tb_writer.add_scalar("val/few_acc", few_acc, step)
+        # except Exception:
+        #     pass
 
         if was_training:
             self.tuner.train()
@@ -1550,47 +1734,202 @@ class Trainer:
         if len(xs) == 0:
             return
 
-        plt.figure(figsize=(8, 5))
-        # head/mid/tail correspond to many/med/few in our buckets
+        # Create subplots for better visualization
+        fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(16, 6))
+        
+        # Left plot: Group accuracies (Head/Mid/Tail)
+        colors = {'many': '#1f77b4', 'med': '#ff7f0e', 'few': '#2ca02c', 'mean': '#d62728', 'acc': '#9467bd'}
+        
         if len(val_hist.get("many", [])) == len(xs):
-            plt.plot(xs, val_hist["many"], label="Head (Many)")
+            ax1.plot(xs, val_hist["many"], label="Head", color=colors['many'], linewidth=2, marker='o', markersize=4)
         if len(val_hist.get("med", [])) == len(xs):
-            plt.plot(xs, val_hist["med"], label="Mid")
+            ax1.plot(xs, val_hist["med"], label="Mid", color=colors['med'], linewidth=2, marker='s', markersize=4)
         if len(val_hist.get("few", [])) == len(xs):
-            plt.plot(xs, val_hist["few"], label="Tail (Few)")
-        # Optionally plot mean/overall lightly
-        if len(val_hist.get("mean", [])) == len(xs):
-            plt.plot(xs, val_hist["mean"], label="Mean (per-class)", linestyle="--", alpha=0.7)
+            ax1.plot(xs, val_hist["few"], label="Tail", color=colors['few'], linewidth=2, marker='^', markersize=4)
+        
+        ax1.set_xlabel("Epoch", fontsize=12)
+        ax1.set_ylabel("Accuracy (%)", fontsize=12)
+        ax1.set_title("Group Accuracy", fontsize=14, fontweight='bold')
+        ax1.grid(True, linestyle="--", alpha=0.3)
+        ax1.legend(fontsize=11)
+        
+        # Set x-axis to show only integer ticks
+        ax1.set_xticks(xs)
+        ax1.set_xticklabels([str(x) for x in xs])
+        
+        # Dynamic y-axis for group accuracies
+        if val_hist.get("many", []) or val_hist.get("med", []) or val_hist.get("few", []):
+            all_vals = []
+            for key in ["many", "med", "few"]:
+                if val_hist.get(key, []):
+                    all_vals.extend(val_hist[key])
+            if all_vals:
+                y_min = max(0, min(all_vals) - 5)
+                y_max = min(100, max(all_vals) + 5)
+                ax1.set_ylim(y_min, y_max)
+        
+        # Right plot: Overall and Mean accuracies
         if len(val_hist.get("acc", [])) == len(xs):
-            plt.plot(xs, val_hist["acc"], label="Overall", linestyle=":", alpha=0.7)
+            ax2.plot(xs, val_hist["acc"], label="Overall Accuracy", color=colors['acc'], 
+                    linewidth=2, marker='D', markersize=4)
+        if len(val_hist.get("mean", [])) == len(xs):
+            ax2.plot(xs, val_hist["mean"], label="Mean per-class", color=colors['mean'], 
+                    linewidth=2, marker='v', markersize=4, linestyle='--')
+        
+        ax2.set_xlabel("Epoch", fontsize=12)
+        ax2.set_ylabel("Accuracy (%)", fontsize=12)
+        ax2.set_title("Overall vs Mean per-class Accuracy", fontsize=14, fontweight='bold')
+        ax2.grid(True, linestyle="--", alpha=0.3)
+        ax2.legend(fontsize=11)
+        
+        # Set x-axis to show only integer ticks
+        ax2.set_xticks(xs)
+        ax2.set_xticklabels([str(x) for x in xs])
+        
+        # Dynamic y-axis for overall/mean accuracies
+        if val_hist.get("acc", []) or val_hist.get("mean", []):
+            all_vals = []
+            for key in ["acc", "mean"]:
+                if val_hist.get(key, []):
+                    all_vals.extend(val_hist[key])
+            if all_vals:
+                y_min = max(0, min(all_vals) - 5)
+                y_max = min(100, max(all_vals) + 5)
+                ax2.set_ylim(y_min, y_max)
+        
+        # Add experiment name as super title
+        try:
+            exp_title = getattr(self.cfg, "exp_name", None)
+            if isinstance(exp_title, str) and len(exp_title.strip()) > 0:
+                fig.suptitle(f"Validation Metrics: {exp_title}", fontsize=16, fontweight='bold')
+            else:
+                fig.suptitle("Validation Metrics Evolution", fontsize=16, fontweight='bold')
+        except Exception:
+            fig.suptitle("Validation Metrics Evolution", fontsize=16, fontweight='bold')
+        
+        plt.tight_layout()
 
-        plt.xlabel("Epoch")
+        import os
+        save_path = os.path.join(out_dir, fname)
+        plt.savefig(save_path, bbox_inches="tight", dpi=150)
+        plt.close()
+        print(f"[val-plot] saved enhanced validation figure to {save_path}")
+        
+        # Also save a simple line plot for quick viewing
+        self._save_simple_val_curve(val_hist, out_dir, "val_simple.png")
+
+    def _save_simple_val_curve(self, val_hist: dict, out_dir: str, fname: str = "val_simple.png"):
+        """Save a simple single-plot version of validation accuracies."""
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except Exception:
+            return
+
+        xs = list(range(1, len(val_hist.get("few", [])) + 1))
+        if len(xs) == 0:
+            return
+
+        plt.figure(figsize=(10, 6))
+        
+        # Plot all metrics on one graph
+        if len(val_hist.get("many", [])) == len(xs):
+            plt.plot(xs, val_hist["many"], label="Head", linewidth=2, marker='o', markersize=3)
+        if len(val_hist.get("med", [])) == len(xs):
+            plt.plot(xs, val_hist["med"], label="Mid", linewidth=2, marker='s', markersize=3)
+        if len(val_hist.get("few", [])) == len(xs):
+            plt.plot(xs, val_hist["few"], label="Tail", linewidth=2, marker='^', markersize=3)
+        if len(val_hist.get("mean", [])) == len(xs):
+            plt.plot(xs, val_hist["mean"], label="Mean per-class", linewidth=2, 
+                    marker='v', markersize=3, linestyle='--')
+        if len(val_hist.get("acc", [])) == len(xs):
+            plt.plot(xs, val_hist["acc"], label="Overall", linewidth=2, 
+                    marker='D', markersize=3, linestyle=':')
+        
+        plt.xlabel("Epoch", fontsize=12)
+        plt.ylabel("Accuracy (%)", fontsize=12)
+        
+        try:
+            exp_title = getattr(self.cfg, "exp_name", "Validation Accuracy")
+            plt.title(f"{exp_title}", fontsize=14, fontweight='bold')
+        except Exception:
+            plt.title("Validation Accuracy Evolution", fontsize=14, fontweight='bold')
+        
+        plt.grid(True, linestyle="--", alpha=0.3)
+        plt.legend(fontsize=10)
+        
+        # Set x-axis to show only integer ticks
+        plt.xticks(xs, [str(x) for x in xs])
+        
+        plt.tight_layout()
+
+        import os
+        save_path = os.path.join(out_dir, fname)
+        plt.savefig(save_path, bbox_inches="tight", dpi=120)
+        plt.close()
+        print(f"[val-plot] saved simple validation figure to {save_path}")
+
+    def _save_test_group_accuracy(self, metrics: dict, out_dir: str, fname: str = "test_group_accuracy.png"):
+        """Save a PNG bar chart for test accuracies (overall/mean/head/mid/tail)."""
+        try:
+            import matplotlib
+            matplotlib.use("Agg")
+            import matplotlib.pyplot as plt
+        except Exception as e:
+            warnings.warn("matplotlib is required to save test accuracy figure. Try: pip install matplotlib")
+            return
+
+        # Collect values with graceful fallback
+        labels = ["Overall", "Head", "Mid", "Tail"]
+        vals = [
+            float(metrics.get("acc", 0.0) or 0.0),
+            float(metrics.get("many_acc", 0.0) or 0.0),
+            float(metrics.get("med_acc", 0.0) or 0.0),
+            float(metrics.get("few_acc", 0.0) or 0.0),
+        ]
+
+        # Render a compact line-style summary so the look
+        # matches the validation curve chart.
+        plt.figure(figsize=(7, 4))
+        xs = [1, 2, 3, 4]
+        # many/med/few
+        plt.plot(xs, [vals[1]] * 4, label="Head")
+        plt.plot(xs, [vals[2]] * 4, label="Mid")
+        plt.plot(xs, [vals[3]] * 4, label="Tail")
+        # mean (per-class) if available
+        mean_val = float(metrics.get("mean_acc", 0.0) or 0.0)
+        plt.plot(xs, [mean_val] * 4, label="Mean (per-class)", linestyle="--")
+        # overall is not shown in the PNG plot per request
+
+        # Hide x content; it's a snapshot
+        plt.xlim(1, 4)
+        plt.xticks([1, 2, 3, 4], ["", "", "", ""])  # no epoch axis here
         plt.ylabel("Accuracy (%)")
-        # Use experiment name as title when available; fallback to default
+        # Consistent y-axis and grid to mirror validation chart
+        plt.ylim(30, 90)
+        plt.yticks([30, 40, 50, 60, 70, 80, 90])
+        plt.grid(True, linestyle="--", alpha=0.4)
+        for y_val in [40, 50, 60, 70, 80, 90]:
+            plt.axhline(y=y_val, color='gray', linestyle='--', alpha=0.3, linewidth=0.5)
+        # Title from exp_name if available
         try:
             exp_title = getattr(self.cfg, "exp_name", None)
             if isinstance(exp_title, str) and len(exp_title.strip()) > 0:
                 plt.title(exp_title)
             else:
-                plt.title("Validation Accuracy by Group")
+                plt.title("Test Accuracy Summary")
         except Exception:
-            plt.title("Validation Accuracy by Group")
-        
-        # Fixed y-axis range: 30-90 with grid lines at 40,50,60,70,80,90
-        plt.ylim(30, 90)
-        plt.yticks([30, 40, 50, 60, 70, 80, 90])
-        plt.grid(True, linestyle="--", alpha=0.4)
-        # Add horizontal grid lines at specific y values
-        for y_val in [40, 50, 60, 70, 80, 90]:
-            plt.axhline(y=y_val, color='gray', linestyle='--', alpha=0.3, linewidth=0.5)
-        
+            plt.title("Test Accuracy Summary")
         plt.legend()
 
         import os
         save_path = os.path.join(out_dir, fname)
         plt.savefig(save_path, bbox_inches="tight")
         plt.close()
-        print(f"[val-plot] saved figure to {save_path}")
+        print(f"[test-plot] saved figure to {save_path}")
+
+    
 
     def _debug_grad_norms(self, current_group=None):
         """Debug gradient norms for U/V, diagonal, and classifier parameters"""
@@ -1626,6 +1965,11 @@ class Trainer:
         
 
     def save_model(self, directory, filename: str = None):
+        # Ensure destination directory exists to avoid torch.save errors
+        try:
+            os.makedirs(directory, exist_ok=True)
+        except Exception:
+            pass
         tuner_dict = self.tuner.state_dict()
         checkpoint = {
             "tuner": tuner_dict,
@@ -1747,6 +2091,35 @@ class Trainer:
         if total_loss is None or n_terms == 0:
             return torch.tensor(0.0, device=self.device)
         return total_loss / float(n_terms)
+
+    def _compute_orthogonal_aux_loss(self) -> torch.Tensor:
+        """
+        Compute orthogonality auxiliary loss for SVD-LoRA modules: 
+        ||U^T U - I||_F^2 + ||V V^T - I||_F^2
+        
+        Iterates through all SVDLoRA and MoESVDLoRA modules in the tuner
+        and accumulates their orthogonality losses.
+        """
+        total_ortho_loss = 0.0
+        n_modules = 0
+        
+        if not hasattr(self, 'tuner') or self.tuner is None:
+            return torch.tensor(0.0, device=self.device)
+        
+        # Import here to avoid circular import
+        from models.modules import SVDLoRA, MoESVDLoRA
+        
+        for name, module in self.tuner.named_modules():
+            if isinstance(module, (SVDLoRA, MoESVDLoRA)):
+                ortho_loss = module.compute_orthogonal_loss()
+                total_ortho_loss += ortho_loss
+                n_modules += 1
+        
+        if n_modules == 0:
+            return torch.tensor(0.0, device=self.device)
+        
+        # Average over modules
+        return total_ortho_loss / n_modules
 
     def _collect_moe_activation_stats(self):
         """
@@ -2189,3 +2562,88 @@ class Trainer:
         if toggled:
             state = "ENABLED" if enabled else "DISABLED"
             print(f"[info] classifier training {state}")
+
+    def _log_weights_to_wandb(self, epoch_idx, *, step=None, log_hist_every=0):
+        """Log model/tuner stats to Weights & Biases safely (rank0 only).
+        Args:
+            epoch_idx: int, 0-based
+            step: Optional[int], wandb step (e.g., global_step). Fallback to epoch.
+            log_hist_every: int, if >0 then wandb.Histogram logs every N epochs
+        """
+        import os, math, torch
+        if not (hasattr(self, 'tuner') and self.tuner is not None):
+            return
+
+        # rank0 guard (DDP/torchrun)
+        rank = int(os.environ.get("RANK", "0"))
+        if rank != 0:
+            return
+
+        def _safe_stats(t, prefix):
+            """Return dict of norm/mean/std for tensor t (float32, finite only)."""
+            d = {}
+            if t is None:
+                return d
+            # detach & cast for numerical stability
+            x = t.detach()
+            # handle sparse just in case
+            if x.is_sparse:
+                x = x.coalesce().values()
+            x = x.float()
+            if x.numel() == 0:
+                return d
+            # compute
+            nrm = x.norm()
+            mean = x.mean()
+            # std for singleton -> 0.0
+            stdv = x.std(unbiased=False) if x.numel() > 1 else torch.tensor(0.0, dtype=x.dtype, device=x.device)
+
+            # isfinite guards
+            for k, val in (("norm", nrm), ("mean", mean), ("std", stdv)):
+                v = float(val.item())
+                if math.isfinite(v):
+                    d[f"{prefix}/{k}"] = v
+            return d
+
+        log_dict = {}
+        # Walk tuner modules (avoid logging the root twice)
+        for name, module in self.tuner.named_modules():
+            if name == "":  # skip root alias
+                continue
+
+            # SVD-LoRA style: U, s, V
+            if hasattr(module, 'U') and hasattr(module, 's') and hasattr(module, 'V'):
+                log_dict.update(_safe_stats(getattr(module, 'U', None), f"weights/{name}/U"))
+                log_dict.update(_safe_stats(getattr(module, 's', None), f"weights/{name}/s"))
+                log_dict.update(_safe_stats(getattr(module, 'V', None), f"weights/{name}/V"))
+
+                # (optional) histogram logging throttled by epoch
+                if log_hist_every and ((epoch_idx + 1) % log_hist_every == 0):
+                    try:
+                        import wandb
+                        wandb.log({
+                            f"histo/{name}/U": wandb.Histogram(module.U.detach().float().cpu()),
+                            f"histo/{name}/s": wandb.Histogram(module.s.detach().float().cpu()),
+                            f"histo/{name}/V": wandb.Histogram(module.V.detach().float().cpu()),
+                        }, step=step if step is not None else (epoch_idx + 1), commit=False)
+                    except Exception:
+                        pass
+
+            # Classic LoRA style: down, up
+            elif hasattr(module, 'down') and hasattr(module, 'up'):
+                log_dict.update(_safe_stats(getattr(module, 'down', None), f"weights/{name}/down"))
+                log_dict.update(_safe_stats(getattr(module, 'up', None), f"weights/{name}/up"))
+
+        # Gradients (only for trainable params in tuner)
+        for name, p in self.tuner.named_parameters():
+            if p.grad is None or p.grad.numel() == 0:
+                continue
+            log_dict.update(_safe_stats(p.grad, f"gradients/{name}"))
+
+        # Epoch info / step
+        log_dict["epoch"] = int(epoch_idx + 1)
+
+        if log_dict:
+            import wandb
+            wandb.log(log_dict, step=step if step is not None else (epoch_idx + 1))
+            print(f"[info] Logged {len(log_dict)} metrics to wandb at epoch {epoch_idx + 1} (rank0)")

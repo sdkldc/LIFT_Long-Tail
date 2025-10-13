@@ -1,0 +1,40 @@
+# LoRA Alpha 설정 예시들
+
+# 1. 일반 LoRA에서 Alpha 설정
+v:
+  lora: true
+  lora_impl: "svd"           # SVD-LoRA 사용
+  lora_layers: "all"
+  lora_targets: ["q", "v"]
+  lora_dim: 8
+  lora_alpha: 2.0            # Alpha = 2.0 (scale = 2.0 / max(1, 8) = 0.25)
+
+# 2. MoE LoRA에서 전체 기본 Alpha 설정
+v2:
+  lora: true
+  lora_moe: true
+  lora_impl: "svd"
+  lora_layers: "all"
+  lora_targets: ["q", "v"]
+  lora_moe_experts: 4
+  lora_moe_topk: 2
+  lora_alpha: 1.5            # 모든 expert에 적용되는 기본 alpha
+  lora_moe_ranks: [8, 8, 8, 8]
+
+# 3. MoE LoRA에서 Expert별 개별 Alpha 설정
+v3:
+  lora: true
+  lora_moe: true
+  lora_impl: "svd"
+  lora_layers: "all"
+  lora_targets: ["q", "v"]
+  lora_moe_experts: 4
+  lora_moe_topk: 2
+  lora_alpha: 1.0            # 기본값 (expert_alphas가 없는 expert에 적용)
+  lora_moe_alphas: [2.0, 1.5, 1.0, 0.5]  # Expert별 개별 alpha
+  lora_moe_ranks: [8, 8, 8, 8]
+
+# Alpha 값에 따른 효과:
+# - Alpha가 클수록: LoRA의 기여도 증가, 더 강한 adaptation
+# - Alpha가 작을수록: LoRA의 기여도 감소, 더 보수적인 adaptation
+# - SVD-LoRA에서 scale = alpha / max(1, rank)로 계산됨
